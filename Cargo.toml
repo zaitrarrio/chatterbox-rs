@@ -1,0 +1,36 @@
+[workspace]
+members = [
+    "crates/chatterbox-core",
+    "crates/chatterbox-cli",
+    "crates/chatterbox-wasm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["zaitrarrio"]
+repository = "https://github.com/zaitrarrio/chatterbox-rs"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+safetensors = "0.8"
+tokenizers = { version = "=1.0.0-rc.5", features = ["wordlevel"] }
+hound = "3"
+half = "2"
+memmap2 = "0.9"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ureq = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

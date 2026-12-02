@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>chatterbox-rs — web demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+    textarea, input { width: 100%; box-sizing: border-box; margin: .25rem 0 .75rem; }
+    button { padding: .5rem 1rem; }
+    pre { background: #f4f4f4; padding: .75rem; overflow: auto; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>chatterbox-rs — web demo</h1>
+  <p>v0.1: the wasm module loads, exposes the config + tokenizer helpers,
+  and reports WebGPU status. Full synthesis needs the ~3.19 GB weights
+  fetched in the browser (v0.2) — <code>synthesize()</code> currently returns
+  a clear <code>NotImplemented</code> error instead of fake audio.</p>
+
+  <label>Text
+    <textarea id="text" rows="3">Hello, this is Chatterbox running in the browser.</textarea>
+  </label>
+  <label>Reference voice (WAV)
+    <input id="voice" type="file" accept=".wav,audio/wav">
+  </label>
+  <p>
+    <button id="init">Init wasm</button>
+    <button id="synth" disabled>Synthesize</button>
+    <button id="gpu">WebGPU status</button>
+  </p>
+  <pre id="log">Click "Init wasm".</pre>
+
+  <script type="module">
+    import init, {
+      init as wasmInit, default_config_json, punc_norm,
+      wav_bytes_to_f32, synthesize, webgpu_status,
+    } from './pkg/chatterbox_wasm.js';
+
+    const log = (m) => { document.getElementById('log').textContent += '\n' + m; };
+    let ready = false;
+
+    document.getElementById('init').addEventListener('click', async () => {
+      await init();
+      wasmInit();
+      ready = true;
+      log('wasm loaded. default config: ' + default_config_json().slice(0, 200) + '…');
+      log('punc_norm("Hello,  world!!") = ' + JSON.stringify(punc_norm('Hello,  world!!')));
+      document.getElementById('synth').disabled = false;
+    });
+
+    document.getElementById('gpu').addEventListener('click', async () => {
+      if (!ready) { log('init first'); return; }
+      log('WebGPU: ' + await webgpu_status());
+    });
+
+    document.getElementById('synth').addEventListener('click', async () => {
+      if (!ready) { log('init first'); return; }
+      const file = document.getElementById('voice').files[0];
+      if (!file) { log('pick a reference .wav first'); return; }
+      const voiceBytes = new Uint8Array(await file.arrayBuffer());
+      const samples = wav_bytes_to_f32(voiceBytes);
+      log(`voice: ${samples.length} samples decoded`);
+      try {
+        await synthesize(document.getElementById('text').value, voiceBytes);
+      } catch (e) {
+        log('synthesize (expected in v0.1): ' + e);
+      }
+    });
+  </script>
+</body>
+</html>

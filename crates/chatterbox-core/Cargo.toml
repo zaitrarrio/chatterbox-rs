@@ -1,0 +1,51 @@
+[package]
+name = "chatterbox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lean hand-rolled inference engine + Chatterbox TTS model (English) — no heavy ML framework"
+repository.workspace = true
+
+[features]
+default = ["cpu"]
+# Pure-Rust CPU backend (plain Rust loops, no BLAS dependency). Always available.
+cpu = []
+# Native GPU via cudarc (CUDA driver API) directly — no Burn/CubeCL layer.
+# Compile-check only on machines without a GPU; runtime needs libcuda + a GPU.
+cuda = ["dep:cudarc"]
+# WebGPU backend (wgpu + hand-written WGSL). Primary GPU path on wasm32.
+webgpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+safetensors.workspace = true
+tokenizers.workspace = true
+hound.workspace = true
+half.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+# cudarc needs one linking feature (`dynamic-loading` loads libcuda at
+# runtime — no CUDA toolkit needed to build) and one CUDA API version
+# feature (`cuda-12080` = build-time API selection; runtime libcuda may
+# be newer). Bump if your target's CUDA is older than 12.8.
+cudarc = { version = "0.17", optional = true, default-features = false, features = [
+    "driver",
+    "cublas",
+    "dynamic-loading",
+    "cuda-12080",
+] }
+wgpu = { version = "30", optional = true, default-features = false, features = [
+    "wgsl",
+] }
+pollster = { version = "1", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console"] }
+
+[dev-dependencies]
+approx = "0.5"

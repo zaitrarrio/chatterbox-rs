@@ -1,0 +1,132 @@
+# Architecture — chatterbox-rs
+
+Lean Rust port of upstream Chatterbox TTS (Resemble AI, MIT, retired Aug 2026;
+pinned to commit `ab55923`). See `docs/UPSTREAM.md` for the full upstream
+research. This doc explains the *engine* choices; `docs/REUSE.md` explains
+what was reused from fastvideo-rs / fastwan-rs.
+
+## Decision log
+
+### 1. No Burn (Dec 1, 2026 — user pivot)
+
+Burn 0.22.1 was evaluated first and **dropped the same day**. Reasons:
+
+- **Wasm size.** Burn pulls CubeCL + the whole tensor framework; the wasm
+  binary is many MB before any model code. The user's primary constraint is
+  a *tiny* wasm.
+- **Slow codegen.** CubeCL JIT-compiles kernels at runtime; on wasm that
+  means a slow first-run codegen step on the user's phone.
+- **Heavy deps.** Burn's feature graph (burn-tensor, burn-nn, burn-store,
+  burn-dispatch, …) is the opposite of the lean goal.
+- **We don't need a framework.** Chatterbox inference is a fixed graph:
+  one Llama decoder, one Conformer encoder, one small U-Net, one vocoder.
+  A minimal f32 tensor engine + hand-written kernels covers it.
+
+What Burn *would* have given (and what replaces it):
+
+| Burn provided | Replacement here |
+|---|---|
+| `Tensor<B, D>` + autodiff | `tensor::Tensor` (row-major f32, plain Rust) — inference only, no autodiff needed |
+| `Device::flex()` CPU | `CpuBackend` (plain loops) |
+| `Device::cuda(i)` (CubeCL/cudarc) | `CudaBackend` — cudarc **directly** (user prefers cudarc; no CubeCL layer) |
+| `Device::webgpu` (wgpu) | `WgpuBackend` — wgpu **directly** + hand-written WGSL |
+| `burn-store` safetensors | `weights::MmapWeights` (memmap2 + safetensors crate) |
+| `burn-nn` Linear/RMSNorm | `nn.rs` (own Linear/Embedding/RMSNorm/RoPE/KV-cache) |
+
+Burn facts that still stand (from the 20:47 check): Burn does NOT require
+CUDA — CPU via NdArray/flex and WebGPU via wgpu need none; CUDA only via
+the CubeCL/cudarc backend. The framework choice changed, not that fact.
+
+### 2. Backend split (explicit — no generic `gpu` flag)
+
+| Backend | Runs on | How | Feature |
+|---|---|---|---|
+| CPU | anywhere | plain Rust loops, no BLAS | `cpu` (default) |
+| CUDA | NVIDIA, native only | cudarc directly: driver API + cuBLAS SGEMM | `cuda` (opt-in) |
+| WebGPU | browsers + native GPUs | wgpu + hand-written WGSL | `webgpu` |
+
+- **Native GPU = cudarc/CUDA.** The user's preference ("I prefer rust on
+  cudarc"). `CudaBackend` opens the device with `CudaDevice::new`, uploads
+  with `memcpy_htod`, runs GEMMs with cuBLAS `Gemm` (column-major trick for
+  row-major tensors), downloads with `memcpy_dtoh`. Elementwise ops fall
+  back to the host in v0.1 (custom NVRTC kernels are v0.2). Compiles
+  without a GPU or CUDA toolkit (cudarc loads `libcuda` at runtime);
+  runtime needs both.
+- **Web GPU = WebGPU/wgpu.** `WgpuBackend` requests a high-performance
+  adapter and dispatches WGSL compute shaders (`shaders.rs`: tiled 16×16
+  matmul, elementwise add/mul, RMSNorm). On native targets the calls are
+  synchronous (poll-wait). On wasm32 the sync readback returns
+  `NotImplemented` — WebGPU completion is driven by the browser event
+  loop, so an async readback (`JsFuture` promise bridge) + async model
+  forward is a v0.2 item. The v0.1 wasm build therefore runs the model
+  on CPU, with the wgpu device available.
+- **CPU = reference.** Every GPU kernel is checked against the CPU
+  implementation (the fastwan `check` discipline). The CPU engine is the
+  behavioral oracle, not a fallback of last resort.
+
+### 3. Tensor engine
+
+One struct: `Tensor { shape: Vec<usize>, data: Vec<f32> }`, row-major.
+Ops: matmul (cache-blocked naive SGEMM), bmm, transpose, slice, reshape,
+elementwise, softmax/silu/gelu/snake, `matmul_last` (batched row multiply).
+No BLAS, no ndarray, no SIMD intrinsics in v0.1 (a hand-written SIMD
+matmul via `std::simd` once stable is a v0.2 option).
+
+Dtypes: weights load as F32/F16/BF16 → f32 host tensors. Q8 (int8,
+group-128 symmetric) and Q4 (4-bit, group-64) quantize/dequantize exist
+in `quant.rs` with dequantize-as-reference; the loader does not yet use
+quantized storage (v0.2).
+
+### 4. Module map (upstream → Rust)
+
+| Upstream | Rust | v0.1 status |
+|---|---|---|
+| `EnTokenizer` + `punc_norm` | `tokenizer.rs` | real (tokenizers 1.0.0-rc.5) |
+| T3 Llama-520M + learned pos emb | `t3.rs`, `nn.rs` | real forward + KV-cache generate + CFG sampling |
+| Perceiver resampler | `conditioning.rs` | real (cross + self attention) |
+| VoiceEncoder (GE2E LSTM) | `conditioning.rs` | real (LSTM cells, partials, L2 norm) |
+| S3TokenizerV2 encoder | `s3tokenizer.rs` | FSQ real; conv/attention encoder stub |
+| S3TokenizerV2 mel (128-bin) | `audio.rs` | real |
+| S3Gen Conformer encoder | `s3gen.rs` | stub (ESPnet rel-pos attention is v0.2) |
+| CFM Euler loop + CFG | `s3gen.rs` | real (cosine schedule, batch-doubled CFG) |
+| ConditionalDecoder U-Net | `s3gen.rs` | stub |
+| CAMPPlus x-vector | (in `s3gen.rs` RefDict) | stub |
+| HiFT vocoder | `vocoder.rs` | iSTFT + Snake + SineGen + weight-norm fuse real; upsample stack stub |
+| Sampling (temp/top-p/min-p/rep) | `sampling.rs` | real, upstream order |
+| Weight loading (safetensors) | `weights.rs` | real (mmap, F32/F16/BF16, weight-norm fuse, `model`-wrapper) |
+| `conds.pt` built-in voice | — | not parsed (torch pickle); reference wav required |
+| Perth watermark | — | omitted (separate model; outputs unwatermarked) |
+
+### 5. Where Burn was impractical (and what was used instead)
+
+- **RoPE-llama3 scaling**: hand-rolled in `nn.rs` (`rope_freqs_llama3`)
+  — a framework would not have saved work; the formula is 20 lines.
+- **KV-cache CFG sampling**: hand-rolled in `t3.rs` — the loop keeps the
+  last hidden for both CFG rows alongside the caches.
+- **FSQ**: pure arithmetic in `s3tokenizer.rs` — no framework needed.
+- **ESPnet rel-pos attention / causal U-Net / weight-norm**: the v0.2
+  work items; no framework has them off the shelf either (candle has no
+  Conformer; Burn has no ESPnet rel-pos attention).
+- **iSTFT / mel frontends**: hand-rolled FFT (radix-2 + Bluestein for the
+  non-power-of-two 400/1920-point STFTs) in `fft.rs`.
+
+### 6. Wasm size budget
+
+Target: **< 3 MB gzipped** for the `chatterbox-wasm` binary (measured
+with `wasm-opt -Oz` + `wasm-strip`; see `VERIFICATION.md` for the
+measured number each release). Levers, in order of effect:
+
+1. No framework (the whole point of the pivot).
+2. `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`
+   (workspace release profile).
+3. `panic = "abort"` on the wasm target (no unwinding tables).
+4. Minimal deps in the wasm build: core + wgpu/web-sys/wasm-bindgen
+   only (no tokio, no ureq, no clap in the wasm crate).
+5. `wasm-opt -Oz` + `wasm-strip` in CI (measured, not just hoped).
+
+### 7. What is NOT in v0.1 (honest stubs)
+
+See README.md "What works / what is stubbed". The rule: a stub fails
+loudly with `NotImplemented` naming the missing piece and the version
+that adds it — never a silent random-output synthesis, never a stub
+that returns plausible audio.

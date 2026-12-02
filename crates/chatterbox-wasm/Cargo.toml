@@ -1,0 +1,26 @@
+[package]
+name = "chatterbox-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Chatterbox TTS in the browser: wasm-bindgen API over chatterbox-core (WebGPU via wgpu)"
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["webgpu"]
+# WebGPU backend (wgpu + WGSL). The wasm build always includes it; the
+# sync model forward still runs on CPU in v0.1 (async WebGPU readback is
+# a v0.2 item — see chatterbox-core backend.rs).
+webgpu = ["chatterbox-core/webgpu"]
+cpu = ["chatterbox-core/cpu"]
+
+[dependencies]
+chatterbox-core = { path = "../chatterbox-core", default-features = false, features = ["cpu"] }
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = ["console", "Navigator", "Window"] }

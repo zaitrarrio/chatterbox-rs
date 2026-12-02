@@ -1,0 +1,27 @@
+[package]
+name = "chatterbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chatterbox-rs command line: synthesize, download weights, info"
+repository.workspace = true
+
+[[bin]]
+name = "chatterbox-rs"
+path = "src/main.rs"
+
+[features]
+default = ["cpu"]
+cpu = ["chatterbox-core/cpu"]
+cuda = ["chatterbox-core/cuda"]
+webgpu = ["chatterbox-core/webgpu"]
+
+[dependencies]
+chatterbox-core = { path = "../chatterbox-core", default-features = false }
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+assert_cmd = "2"
