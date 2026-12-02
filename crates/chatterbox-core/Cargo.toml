@@ -34,6 +34,7 @@ anyhow.workspace = true
 cudarc = { version = "0.17", optional = true, default-features = false, features = [
     "driver",
     "cublas",
+    "nvrtc",
     "dynamic-loading",
     "cuda-12080",
 ] }
@@ -49,3 +50,8 @@ web-sys = { version = "0.3", features = ["console"] }
 
 [dev-dependencies]
 approx = "0.5"
+
+# wasm32-only: runs the wasm async-readback test under `wasm-pack test`
+# in a browser with WebGPU. Never built on native targets.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

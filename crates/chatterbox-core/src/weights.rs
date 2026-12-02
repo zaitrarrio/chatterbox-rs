@@ -115,23 +115,42 @@ impl MmapWeights {
         Tensor::new(meta.shape.clone(), data)
     }
 
-    /// Fuse a weight-norm pair (`{prefix}.weight_g` + `{prefix}.weight_v`)
-    /// into a single weight tensor, per output channel (dim 0).
-    /// Returns `None` when either half is missing.
+    /// Fuse a weight-norm pair into a single weight tensor, per output
+    /// channel (dim 0). Returns `None` when either half is missing.
+    ///
+    /// Two layouts are supported (v0.2):
+    /// - legacy: `{prefix}.weight_g` + `{prefix}.weight_v`
+    /// - `torch.nn.utils.parametrizations` (the format the real
+    ///   `s3gen.safetensors` checkpoint uses for every HiFT/F0 weight):
+    ///   `{prefix}.parametrizations.weight.original0` (g) +
+    ///   `{prefix}.parametrizations.weight.original1` (v).
+    ///   `original0` may be `[C, 1, 1]` rather than `[C]`; it is flattened.
+    ///   For transpose convs `original0` is `[in_channels, 1, 1]` and the
+    ///   fusion is still per-dim-0 slice, matching the vocoder loader.
     pub fn get_weight_norm_fused(&self, prefix: &str) -> Result<Option<Tensor>> {
-        let g_name = format!("{prefix}.weight_g");
-        let v_name = format!("{prefix}.weight_v");
-        if !self.contains(&g_name) || !self.contains(&v_name) {
-            return Ok(None);
-        }
+        let legacy_g = format!("{prefix}.weight_g");
+        let legacy_v = format!("{prefix}.weight_v");
+        let (g_name, v_name) = if self.contains(&legacy_g) && self.contains(&legacy_v) {
+            (legacy_g, legacy_v)
+        } else {
+            let p_g = format!("{prefix}.parametrizations.weight.original0");
+            let p_v = format!("{prefix}.parametrizations.weight.original1");
+            if !self.contains(&p_g) || !self.contains(&p_v) {
+                return Ok(None);
+            }
+            (p_g, p_v)
+        };
         let g = self.get_f32(&g_name)?;
         let v = self.get_f32(&v_name)?;
-        if g.ndim() != 1 || v.ndim() < 2 || g.shape[0] != v.shape[0] {
+        // Flatten g: legacy `[C]` or parametrizations `[C, 1, 1]`.
+        let g_flat: Vec<f32> = g.data.clone();
+        if v.ndim() < 2 || g_flat.len() != v.shape[0] {
             return Err(ChatterboxError::WeightLoad(format!(
                 "bad weight-norm pair {prefix}: g {:?} v {:?}",
                 g.shape, v.shape
             )));
         }
+        let g = Tensor::new(vec![g_flat.len()], g_flat)?;
         let out_ch = v.shape[0];
         let per_ch: usize = v.shape[1..].iter().product();
         let mut data = v.data.clone();
@@ -274,6 +293,35 @@ mod tests {
         let fused = w.get_weight_norm_fused("conv").unwrap().unwrap();
         assert!((fused.data[0] - 6.0).abs() < 1e-6);
         assert!((fused.data[1] - 8.0).abs() < 1e-6);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn weight_norm_fusion_parametrizations_format() {
+        // Same math as above, but in the `parametrizations` layout the
+        // real s3gen.safetensors uses, with g stored as [C, 1, 1].
+        let dir = std::env::temp_dir().join("chatterbox-test-weights");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wn2.safetensors");
+        let vb: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let gb: Vec<u8> = [10.0f32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let views = [
+            (
+                "conv.parametrizations.weight.original1".to_string(),
+                TensorView::new(Dtype::F32, vec![1, 2], &vb).unwrap(),
+            ),
+            (
+                "conv.parametrizations.weight.original0".to_string(),
+                TensorView::new(Dtype::F32, vec![1, 1, 1], &gb).unwrap(),
+            ),
+        ];
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        let w = MmapWeights::open(&path).unwrap();
+        let fused = w.get_weight_norm_fused("conv").unwrap().unwrap();
+        assert!((fused.data[0] - 6.0).abs() < 1e-6);
+        assert!((fused.data[1] - 8.0).abs() < 1e-6);
+        // Missing either half → None, not an error.
+        assert!(w.get_weight_norm_fused("nope").unwrap().is_none());
         std::fs::remove_file(&path).unwrap();
     }
 }

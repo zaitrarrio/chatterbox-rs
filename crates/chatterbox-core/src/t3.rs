@@ -115,14 +115,20 @@ impl T3 {
 
     /// Load weights from a `t3_cfg.safetensors` mmap.
     ///
-    /// Name mapping (upstream HF Llama names → this struct):
-    /// `model.layers.N.{input_layernorm.weight, self_attn.{q,k,v,o}_proj.weight,
+    /// Name mapping (verified against the real checkpoint header,
+    /// 2026-12-02 — v0.2 CORRECTS v0.1, which assumed HF Llama
+    /// `model.*` names that do not exist in this file):
+    /// `tfmr.layers.N.{input_layernorm.weight, self_attn.{q,k,v,o}_proj.weight,
     /// post_attention_layernorm.weight, mlp.{gate,up,down}_proj.weight}`,
-    /// `model.norm.weight`, `text_emb.weight`, `speech_emb.weight`,
+    /// `tfmr.norm.weight`, `text_emb.weight`, `speech_emb.weight`,
     /// `text_head.weight`, `speech_head.weight`,
     /// `text_pos_emb.emb.weight`, `speech_pos_emb.emb.weight`,
-    /// `cond_enc.speaker_proj.weight`, `cond_enc.emotion_proj.weight`.
-    /// A top-level `"model"` wrapper key is unwrapped when present.
+    /// `cond_enc.spkr_enc.{weight,bias}` (upstream `nn.Linear`, HAS a
+    /// bias — v0.1 dropped it), `cond_enc.emotion_adv_fc.weight`
+    /// (no bias, upstream `bias=False`).
+    /// `tfmr.embed_tokens.weight` [8, 1024] is present in the file but
+    /// unused by upstream's forward (input embeddings come from
+    /// `text_emb` / `speech_emb`); it is ignored here.
     /// Missing keys are collected and reported (strict=False semantics:
     /// the load succeeds only if every *required* tensor is present).
     pub fn from_weights(cfg: T3Config, w: &MmapWeights) -> Result<Self> {
@@ -161,17 +167,18 @@ impl T3 {
         if let Some(t) = get(w, "speech_pos_emb.emb.weight", &mut missing) {
             model.speech_pos_emb = t;
         }
-        if let Some(t) = get(w, "cond_enc.speaker_proj.weight", &mut missing) {
-            model.speaker_proj = Linear::new(t, None)?;
+        if let Some(t) = get(w, "cond_enc.spkr_enc.weight", &mut missing) {
+            let b = get(w, "cond_enc.spkr_enc.bias", &mut missing);
+            model.speaker_proj = Linear::new(t, b)?;
         }
-        if let Some(t) = get(w, "cond_enc.emotion_proj.weight", &mut missing) {
+        if let Some(t) = get(w, "cond_enc.emotion_adv_fc.weight", &mut missing) {
             model.emotion_proj = Linear::new(t, None)?;
         }
-        if let Some(t) = get(w, "model.norm.weight", &mut missing) {
+        if let Some(t) = get(w, "tfmr.norm.weight", &mut missing) {
             model.final_norm_gamma = t;
         }
         for (i, layer) in model.layers.iter_mut().enumerate() {
-            let p = format!("model.layers.{i}");
+            let p = format!("tfmr.layers.{i}");
             if let Some(t) = get(w, &format!("{p}.input_layernorm.weight"), &mut missing) {
                 layer.input_layernorm_gamma = t;
             }

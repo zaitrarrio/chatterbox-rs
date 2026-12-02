@@ -17,7 +17,7 @@
 //! `resemble-perth` repo). Outputs are unwatermarked; documented in README.
 
 use crate::audio::{read_wav, resample_linear};
-use crate::conditioning::{PerceiverResampler, VoiceEncoder};
+use crate::conditioning::{CampPlus, PerceiverResampler, VoiceEncoder};
 use crate::config::{ChatterboxConfig, GenerationConfig, S3GEN_SR, S3_SR};
 use crate::error::{ChatterboxError, Result};
 use crate::s3gen::{RefDict, S3Gen};
@@ -38,6 +38,7 @@ pub struct ChatterboxTTS {
     pub voice_encoder: VoiceEncoder,
     pub perceiver: PerceiverResampler,
     pub s3_tokenizer: AudioEncoderV2,
+    pub campplus: CampPlus,
 }
 
 impl ChatterboxTTS {
@@ -61,19 +62,29 @@ impl ChatterboxTTS {
         let tokenizer = EnTokenizer::load(&files.tokenizer_path())?;
         let t3_w = MmapWeights::open(&files.t3_path())?;
         let t3 = T3::from_weights(cfg.t3.clone(), &t3_w)?;
-        // s3gen + voice-encoder weights are mapped in v0.2; the mmap open
-        // here at least proves the files parse.
-        let _s3_w = MmapWeights::open(&files.s3gen_path())?;
-        let _ve_w = MmapWeights::open(&files.ve_path())?;
+        // v0.2: every module loads its real weights. `t3_cfg` holds the
+        // perceiver (`cond_enc.perceiver.*`); `s3gen.safetensors` holds
+        // S3Gen (`flow.*`), HiFT (`mel2wav.*`), the S3 tokenizer
+        // (`tokenizer.*`) and CAMPPlus (`speaker_encoder.*`);
+        // `ve.safetensors` holds the VoiceEncoder LSTM (`lstm.*`, `proj.*`).
+        let perceiver = PerceiverResampler::from_weights(&t3_w)?;
+        let s3_w = MmapWeights::open(&files.s3gen_path())?;
+        let s3gen = S3Gen::from_weights(cfg.s3gen.clone(), &s3_w)?;
+        let vocoder = HiftGenerator::from_weights(cfg.vocoder.clone(), &s3_w)?;
+        let s3_tokenizer = AudioEncoderV2::from_weights(&s3_w)?;
+        let campplus = CampPlus::from_weights(&s3_w)?;
+        let ve_w = MmapWeights::open(&files.ve_path())?;
+        let voice_encoder = VoiceEncoder::from_weights(&ve_w)?;
         Ok(Self {
             cfg: cfg.clone(),
             tokenizer,
             t3,
-            s3gen: S3Gen::new(cfg.s3gen.clone()),
-            vocoder: HiftGenerator::new(cfg.vocoder.clone()),
-            voice_encoder: VoiceEncoder::zeros(cfg.voice_encoder.clone()),
-            perceiver: PerceiverResampler::zeros(1024, 32, 4),
-            s3_tokenizer: AudioEncoderV2::unloaded(),
+            s3gen,
+            vocoder,
+            voice_encoder,
+            perceiver,
+            s3_tokenizer,
+            campplus,
         })
     }
 
@@ -107,7 +118,12 @@ impl ChatterboxTTS {
         // S3Gen ref dict: first 10 s @ 24 kHz.
         let wav24 = resample_linear(wav, sr, S3GEN_SR);
         let wav24_10s: Vec<f32> = wav24.iter().take(10 * S3GEN_SR as usize).copied().collect();
-        let ref_dict = RefDict::from_ref_wav(&wav24_10s, &self.cfg.s3gen)?;
+        let ref_dict = RefDict::from_ref_wav(
+            &wav24_10s,
+            &self.cfg.s3gen,
+            &self.s3_tokenizer,
+            &self.campplus,
+        )?;
         Ok((cond, ref_dict))
     }
 

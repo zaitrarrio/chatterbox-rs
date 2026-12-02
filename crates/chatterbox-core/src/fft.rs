@@ -143,8 +143,12 @@ pub fn stft_mag(
             p.push(*signal.get(i).unwrap_or(&0.0));
         }
         p.extend_from_slice(signal);
-        for i in (0..pad).rev() {
-            let idx = signal.len().saturating_sub(2).saturating_sub(i);
+        // Right reflect pad, descending from the second-to-last sample
+        // (torch/numpy `reflect`): len-2, len-3, ..., len-1-pad.
+        // (v0.2 fix: the old loop emitted them ascending, which shifted
+        // the last center=True STFT frame by one sample.)
+        for i in 0..pad {
+            let idx = signal.len().saturating_sub(2 + i);
             p.push(*signal.get(idx).unwrap_or(&0.0));
         }
         p

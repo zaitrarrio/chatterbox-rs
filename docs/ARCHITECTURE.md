@@ -48,18 +48,23 @@ the CubeCL/cudarc backend. The framework choice changed, not that fact.
 - **Native GPU = cudarc/CUDA.** The user's preference ("I prefer rust on
   cudarc"). `CudaBackend` opens the device with `CudaDevice::new`, uploads
   with `memcpy_htod`, runs GEMMs with cuBLAS `Gemm` (column-major trick for
-  row-major tensors), downloads with `memcpy_dtoh`. Elementwise ops fall
-  back to the host in v0.1 (custom NVRTC kernels are v0.2). Compiles
-  without a GPU or CUDA toolkit (cudarc loads `libcuda` at runtime);
-  runtime needs both.
+  row-major tensors), downloads with `memcpy_dtoh`. Elementwise ops run
+  on-GPU since v0.2 (inline NVRTC kernels `cb_add` / `cb_mul` /
+  `cb_rmsnorm`, compiled at backend creation; `libnvrtc` absent at
+  runtime → host fallback, GEMM stays on cuBLAS). `CudaBackend::new`
+  catches cudarc's `libcuda`-missing panic and returns a `Gpu` error,
+  so the CLI's CPU fallback works. Compiles without a GPU or CUDA
+  toolkit (cudarc loads `libcuda` at runtime); runtime needs both.
 - **Web GPU = WebGPU/wgpu.** `WgpuBackend` requests a high-performance
   adapter and dispatches WGSL compute shaders (`shaders.rs`: tiled 16×16
   matmul, elementwise add/mul, RMSNorm). On native targets the calls are
-  synchronous (poll-wait). On wasm32 the sync readback returns
-  `NotImplemented` — WebGPU completion is driven by the browser event
-  loop, so an async readback (`JsFuture` promise bridge) + async model
-  forward is a v0.2 item. The v0.1 wasm build therefore runs the model
-  on CPU, with the wgpu device available.
+  synchronous (poll-wait). On wasm32 the sync readback still returns
+  `NotImplemented` (a sync call cannot block for the browser event loop)
+  — but v0.2 adds the async path: `readback_async` / `matmul_async` /
+  `add_async` / `mul_async` / `rmsnorm_async`, driven by a std-only
+  `MapReady` future over `map_async` (no new deps), exposed to JS as
+  `webgpu_add` / `webgpu_selftest`. The wasm model forward itself is
+  still CPU in v0.2 (async forward is a later item).
 - **CPU = reference.** Every GPU kernel is checked against the CPU
   implementation (the fastwan `check` discipline). The CPU engine is the
   behavioral oracle, not a fallback of last resort.
@@ -83,15 +88,15 @@ quantized storage (v0.2).
 |---|---|---|
 | `EnTokenizer` + `punc_norm` | `tokenizer.rs` | real (tokenizers 1.0.0-rc.5) |
 | T3 Llama-520M + learned pos emb | `t3.rs`, `nn.rs` | real forward + KV-cache generate + CFG sampling |
-| Perceiver resampler | `conditioning.rs` | real (cross + self attention) |
-| VoiceEncoder (GE2E LSTM) | `conditioning.rs` | real (LSTM cells, partials, L2 norm) |
-| S3TokenizerV2 encoder | `s3tokenizer.rs` | FSQ real; conv/attention encoder stub |
+| Perceiver resampler | `conditioning.rs` | real (v0.2: single shared `AttentionBlock2`, real LN + biases; head count 4 assumed — upstream redacts the default, see below) |
+| VoiceEncoder (GE2E LSTM) | `conditioning.rs` | real (LSTM cells, partials, L2 norm) + `from_weights` (`ve.safetensors`) |
+| S3TokenizerV2 encoder | `s3tokenizer.rs` | real (conv stack + FSMN attention + FSQ) |
 | S3TokenizerV2 mel (128-bin) | `audio.rs` | real |
-| S3Gen Conformer encoder | `s3gen.rs` | stub (ESPnet rel-pos attention is v0.2) |
+| S3Gen Conformer encoder | `s3gen.rs` | real (6 + 4 layers, ESPnet rel-pos attention) |
 | CFM Euler loop + CFG | `s3gen.rs` | real (cosine schedule, batch-doubled CFG) |
-| ConditionalDecoder U-Net | `s3gen.rs` | stub |
-| CAMPPlus x-vector | (in `s3gen.rs` RefDict) | stub |
-| HiFT vocoder | `vocoder.rs` | iSTFT + Snake + SineGen + weight-norm fuse real; upsample stack stub |
+| ConditionalDecoder U-Net | `s3gen.rs` | real (1 down + 12 mid + 1 up × 4 transformers) |
+| CAMPPlus x-vector | `conditioning.rs` | real (FCM + TDNN + stats pool → 192-d) |
+| HiFT vocoder | `vocoder.rs` | real (upsample stack + ResBlocks + F0 predictor + NSF + iSTFT) |
 | Sampling (temp/top-p/min-p/rep) | `sampling.rs` | real, upstream order |
 | Weight loading (safetensors) | `weights.rs` | real (mmap, F32/F16/BF16, weight-norm fuse, `model`-wrapper) |
 | `conds.pt` built-in voice | — | not parsed (torch pickle); reference wav required |
@@ -104,9 +109,9 @@ quantized storage (v0.2).
 - **KV-cache CFG sampling**: hand-rolled in `t3.rs` — the loop keeps the
   last hidden for both CFG rows alongside the caches.
 - **FSQ**: pure arithmetic in `s3tokenizer.rs` — no framework needed.
-- **ESPnet rel-pos attention / causal U-Net / weight-norm**: the v0.2
-  work items; no framework has them off the shelf either (candle has no
-  Conformer; Burn has no ESPnet rel-pos attention).
+- **ESPnet rel-pos attention / causal U-Net / weight-norm**: hand-rolled
+  in v0.2 (`s3gen.rs`, `vocoder.rs`); no framework has them off the shelf
+  either (candle has no Conformer; Burn has no ESPnet rel-pos attention).
 - **iSTFT / mel frontends**: hand-rolled FFT (radix-2 + Bluestein for the
   non-power-of-two 400/1920-point STFTs) in `fft.rs`.
 
@@ -124,9 +129,31 @@ measured number each release). Levers, in order of effect:
    only (no tokio, no ureq, no clap in the wasm crate).
 5. `wasm-opt -Oz` + `wasm-strip` in CI (measured, not just hoped).
 
-### 7. What is NOT in v0.1 (honest stubs)
+### 7. What is NOT in v0.2 (honest stubs + known caveats)
 
-See README.md "What works / what is stubbed". The rule: a stub fails
-loudly with `NotImplemented` naming the missing piece and the version
-that adds it — never a silent random-output synthesis, never a stub
-that returns plausible audio.
+See README.md "What is still stubbed". The rule: a stub fails loudly
+with `NotImplemented` naming the missing piece and the version that adds
+it — never a silent random-output synthesis, never a stub that returns
+plausible audio.
+
+Known caveats (v0.2 integration, Dec 2, 2026):
+- **Perceiver head count is assumed, not verified.** Upstream redacts
+  the `Perceiver.__init__` defaults in the published source, and the
+  checkpoint (`cond_enc.perceiver.attn.*`, single [1024, 1024] matrices)
+  does not pin the head count. This port uses 4 heads × 256 dim (the
+  v0.1 choice). If real-weight audio is wrong, 1 head (the
+  `AttentionBlock2` default) is the first thing to try.
+- **CAMPPlus fbank frontend is not numerically verified vs torchaudio**
+  (not installed on the build VM): implemented from documented Kaldi
+  defaults; judgement calls (whole-signal DC removal before framing,
+  log floor `ln(max(e, 1e-10))`) are documented in code.
+- **`istft_from_post` length**: returns `480·T_mel + 16` samples;
+  upstream `torch.istft(center=True)` may trim to exactly `480·T_mel`.
+  The 16-sample (0.67 ms) tail is inaudible; kept the v0.1-tested
+  behavior rather than guessing.
+- **`fft::stft_mag` right reflect-pad was reversed in v0.1** (ascending
+  instead of descending); fixed in v0.2 — it shifted the last
+  center=True STFT frame by one sample.
+- **`weights::get_weight_norm_fused` now understands the checkpoint's
+  `parametrizations` weight-norm format** (v0.1 looked only for legacy
+  `weight_g`/`weight_v`, which do not exist in `s3gen.safetensors`).

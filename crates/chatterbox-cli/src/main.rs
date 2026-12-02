@@ -95,7 +95,7 @@ fn main() -> Result<()> {
 fn synthesize(args: SynthArgs) -> Result<()> {
     if args.backend != "cpu" {
         eprintln!(
-            "note: backend '{}' requested; v0.1 model forward runs on CPU. \
+            "note: backend '{}' requested; v0.2 model forward runs on CPU. \
              GPU backends accelerate individual ops (see `chatterbox-rs info`).",
             args.backend
         );
@@ -197,20 +197,24 @@ fn info(args: InfoArgs) -> Result<()> {
     println!();
     println!("pipeline: text -> EnTokenizer (704) -> T3 Llama-520M -> S3Gen CFM (10 steps) -> HiFT -> 24 kHz WAV");
     println!("T3: hidden 1024, 30 layers, 16 heads, RoPE-llama3 theta 500k, speech vocab 8194");
-    println!("S3Gen: Conformer 512-d x6, CFM CFG 0.7, 80-bin mel @ 50 fps");
+    println!("S3Gen: Conformer 512-d 6+4 layers (second stack after x2 upsample), CFM CFG 0.7, 80-bin mel @ 50 fps");
     println!("vocoder: HiFT (NSF + iSTFT 16/4), upsample [8, 5, 3]");
-    println!("voice: GE2E LSTM 256-d + Perceiver (32 queries) + S3TokenizerV2 (FSQ 3^8)");
+    println!("voice: GE2E LSTM 256-d + Perceiver (32 queries, shared attn block) + CAMPPlus 192-d + S3TokenizerV2 (FSQ 3^8)");
     println!();
-    println!("backends (v0.1):");
+    println!("backends (v0.2):");
     println!("  cpu    — pure-Rust tensor engine (default, always available)");
-    println!("  cuda   — cudarc directly (cuBLAS SGEMM); needs libcuda + GPU at runtime");
-    println!("  webgpu — wgpu + hand-written WGSL; wasm32 target (async readback is v0.2)");
+    println!("  cuda   — cudarc directly (cuBLAS SGEMM + NVRTC elementwise kernels); needs libcuda + GPU at runtime");
+    println!(
+        "  webgpu — wgpu + hand-written WGSL; wasm32 target (async readback implemented in v0.2)"
+    );
     println!();
     println!("weights (~3.19 GB, ResembleAI/chatterbox): t3_cfg.safetensors, s3gen.safetensors,");
     println!("  ve.safetensors, tokenizer.json, conds.pt — see `chatterbox-rs download --dry-run`");
     println!();
-    println!("v0.1 status: T3 forward + CFG sampling + FSQ + CFM loop + iSTFT are real;");
-    println!("  Conformer encoder, CFM U-Net decoder, HiFT upsample stack, CAMPPlus and");
-    println!("  the S3TokenizerV2 encoder are shape-only stubs (see README.md).");
+    println!("v0.2 status: all pipeline modules are real forwards (Conformer, CFM U-Net,");
+    println!("  S3TokenizerV2 encoder, HiFT upsample stack, CAMPPlus, wasm async readback,");
+    println!("  cudarc elementwise kernels). Remaining: conds.pt (torch pickle, use a");
+    println!("  reference WAV), Perth watermark (omitted), wasm weight-fetch path,");
+    println!("  Meanflow/Turbo mode, long-audio tokenizer sliding window (see README.md).");
     Ok(())
 }

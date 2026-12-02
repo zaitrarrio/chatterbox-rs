@@ -212,20 +212,23 @@ impl Tensor {
         })
     }
 
-    /// Add a 1-D bias broadcast over the last dimension of a 2-D tensor.
+    /// Add a 1-D bias broadcast over the last dimension (any ndim ≥ 2;
+    /// v0.2 generalized from 2-D-only, which the Perceiver's 3-D
+    /// `[1, 32, 1024]` projections need).
     pub fn add_row_bias(&self, bias: &Self) -> Result<Self> {
-        if self.ndim() != 2 || bias.ndim() != 1 || bias.shape[0] != self.shape[1] {
+        let last = match self.shape.last() {
+            Some(&d) => d,
+            None => 0,
+        };
+        if self.ndim() < 2 || bias.ndim() != 1 || bias.shape[0] != last {
             return Err(ChatterboxError::Shape(format!(
                 "add_row_bias {:?} + {:?}",
                 self.shape, bias.shape
             )));
         }
-        let (r, c) = (self.shape[0], self.shape[1]);
         let mut out = self.data.clone();
-        for i in 0..r {
-            for j in 0..c {
-                out[i * c + j] += bias.data[j];
-            }
+        for (i, v) in out.iter_mut().enumerate() {
+            *v += bias.data[i % last];
         }
         Ok(Self {
             shape: self.shape.clone(),
