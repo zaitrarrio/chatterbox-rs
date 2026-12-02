@@ -95,14 +95,19 @@ Note: `strip = true` makes wasm-bindgen warn about the missing
   - vocoder OK **+8.1 s**: 4,336 samples (0.18 s audio),
     finite=true, peak=0.9900
   - **Total ~4.3 min for 5 tokens.** No errors, finite audio out.
-- Full CLI `synthesize --text "Hello world"` (release, detached):
-  RUNNING at time of writing (see "Still open" below) — at 17 s/token
-  a short phrase is a ~10–15 min job on this VM's naive CPU engine,
-  and an earlier foreground run was killed by the exec service at
-  ~59 min (SIGTERM, no output — the run had likely generated ~200
-  tokens without EOS against the sine-tone reference). The probe above
-  is the end-to-end proof; the CLI run is left detached and its result
-  (weights/out.wav + weights/synth.log) will be recorded when it lands.
+- Full CLI `synthesize --text "Hello world"` (release, detached,
+  pid 2533, log `weights/synth.log`, output `weights/out.wav`):
+  STILL RUNNING at push time (~10 min CPU, no output — the CLI prints
+  nothing until the end). At 17 s/token it is ~35 tokens in with no
+  EOS yet, which suggests the model is babbling against the sine-tone
+  reference (a real voice may stop sooner) or simply needs longer.
+  An earlier foreground run was killed by the exec service at ~59 min
+  (SIGTERM, no output — likely ~200 tokens without EOS). The probe
+  above is the end-to-end proof; the detached CLI run is left to
+  finish and its result should be recorded when it lands. If it is
+  still running after ~30 min, kill it and treat "no EOS against a
+  sine reference" as the finding, not a product bug, until tested
+  with a real voice.
 - **T3 key-name bug found + fixed by the real-weights run (v0.2
   integration):** v0.1's `T3::from_weights` assumed HF Llama
   `model.layers.*` / `model.norm.weight` /
@@ -126,10 +131,21 @@ Note: `strip = true` makes wasm-bindgen warn about the missing
 # -> Error: weights not found ... (unchanged from v0.1)
 ```
 
+## Push (v0.2, Dec 2, 2026)
+
+- Remote tip checked first: `a4aeac6a` (unchanged since v0.1), remote
+  tree 45 blobs / 60 entries; local file set 46 (all 45 remote files
+  + new `examples/stage_probe.rs`), no deletions — safe to push.
+- `ghapi push-local` → commit **`64de3e7607889f1114bfb4315d4c4fb9c93e3c4b`**,
+  parent `a4aeac6a`, 46 files, 593,719 bytes.
+- Verified by authenticated read-back: remote tip is `64de3e76`,
+  tree `afe2c7e0`, **46 blobs / 61 entries, exact match with local**
+  (no missing, no extra). Local commit `99ac531` holds the same content.
+
 ## Still open (not verified on this VM)
 
 - Full CLI `synthesize` completion + audio quality judgement (running
-  detached; probe proves the path end-to-end, CLI run pending).
+  detached, pid 2533; probe proves the path end-to-end, CLI run pending).
   **Audio quality is unverified**: the probe's output is 0.18 s of
   sine-reference speech — finite and shaped correctly, but nobody has
   listened to a real-voice phrase yet. The Perceiver head-count
