@@ -45,6 +45,25 @@ pub fn punc_norm(text: &str) -> String {
     chatterbox_core::tokenizer::punc_norm(text)
 }
 
+/// Normalize text the way upstream Turbo `punc_norm` does (reduced
+/// variant: no `...` → `, `, no `;` rule, no ` - ` rule).
+#[wasm_bindgen]
+pub fn punc_norm_turbo(text: &str) -> String {
+    chatterbox_core::tokenizer::punc_norm_turbo(text)
+}
+
+/// Default Turbo pipeline config as JSON (GPT-2-medium T3 + meanflow S3Gen).
+#[wasm_bindgen]
+pub fn default_turbo_config_json() -> String {
+    serde_json::to_string(&ChatterboxConfig::turbo()).unwrap_or_else(|_| "{}".into())
+}
+
+/// Default Nano pipeline config as JSON (GPT-2-small T3 + meanflow S3Gen).
+#[wasm_bindgen]
+pub fn default_nano_config_json() -> String {
+    serde_json::to_string(&ChatterboxConfig::nano()).unwrap_or_else(|_| "{}".into())
+}
+
 /// Encode WAV bytes (16-bit PCM) to f32 mono samples at the given rate.
 /// Used by the demo page to prepare reference audio.
 #[wasm_bindgen]

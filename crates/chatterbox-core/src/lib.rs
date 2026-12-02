@@ -22,8 +22,10 @@ pub mod s3tokenizer;
 pub mod sampling;
 pub mod shaders;
 pub mod t3;
+pub mod t3_gpt2;
 pub mod tensor;
 pub mod tokenizer;
+pub mod turbo;
 pub mod vocoder;
 pub mod weights;
 
@@ -31,3 +33,4 @@ pub use config::ChatterboxConfig;
 pub use error::{ChatterboxError, Result};
 pub use pipeline::ChatterboxTTS;
 pub use tensor::Tensor;
+pub use turbo::ChatterboxTurboTTS;

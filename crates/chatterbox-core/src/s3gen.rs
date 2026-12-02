@@ -53,9 +53,13 @@
 //!   port implements the B=1, exact-length inference path (the only path
 //!   upstream uses: `assert batch size 1`), where all masks are all-ones
 //!   and therefore no-ops. Padded batches are not supported.
-//! - Meanflow mode (`meanflow=True`, Turbo) is NOT implemented: the
-//!   `time_embed_mixer` (`utils/intmeanflow.py`) and `basic_euler` path
-//!   are out of scope; `ConditionalDecoder` runs the standard CFM path.
+//! - Meanflow mode (`meanflow=True`, Turbo) is implemented: the
+//!   `time_embed_mixer` (`utils/intmeanflow.py`, `Linear(2048 → 1024,
+//!   bias=False)`, `[I | 0]` init) mixes the `t`/`r` time embeddings in
+//!   `ConditionalDecoder::forward_meanflow`, and `basic_euler` runs the
+//!   2-step no-CFG, no-cosine Euler loop (`flow_matching.py:
+//!   CausalConditionalCFM.forward` with `meanflow=True`). The standard
+//!   10-step cosine/CFG path is unchanged.
 
 use crate::audio::{log_mel_80_s3gen, resample_linear};
 use crate::conditioning::CampPlus;
@@ -1543,6 +1547,13 @@ pub struct ConditionalDecoder {
     pub head_dim: usize,
     pub time_mlp_1: Linear, // [1024, 320]
     pub time_mlp_2: Linear, // [1024, 1024]
+    /// Meanflow time-embed mixer (`decoder.py`: `time_embed_mixer`,
+    /// `utils/intmeanflow.py:get_intmeanflow_time_mixer`):
+    /// `Linear(2048 → 1024, bias=False)` over `cat([t_emb, r_emb])`,
+    /// `[I | 0]` init. `None` in the standard (non-meanflow) decoder;
+    /// present in `s3gen_meanflow.safetensors` as
+    /// `flow.decoder.estimator.time_embed_mixer.weight`.
+    pub time_embed_mixer: Option<Linear>,
     pub down_blocks: Vec<UnetStage>,
     pub mid_blocks: Vec<(CausalResnetBlock1D, Vec<BasicTransformerBlock>)>,
     pub up_blocks: Vec<UnetStage>,
@@ -1628,6 +1639,7 @@ impl ConditionalDecoder {
         Self {
             time_mlp_1: Linear::zeros(in_channels, time_emb_dim, true),
             time_mlp_2: Linear::zeros(time_emb_dim, time_emb_dim, true),
+            time_embed_mixer: None,
             down_blocks,
             mid_blocks,
             up_blocks,
@@ -1653,6 +1665,9 @@ impl ConditionalDecoder {
         let time_emb_dim = m.time_embed_dim();
         m.time_mlp_1.weight = Tensor::rand(vec![time_emb_dim, 320], seed, -0.05, 0.05);
         m.time_mlp_2.weight = Tensor::rand(vec![time_emb_dim, time_emb_dim], seed + 1, -0.05, 0.05);
+        // Random mixer with the upstream [I | 0] init shape (used by the
+        // meanflow tests); real weights come from `load`.
+        m.time_embed_mixer = Some(time_mixer_identity(time_emb_dim));
         for (i, stage) in m.down_blocks.iter_mut().enumerate() {
             *stage = UnetStage::random(
                 320,
@@ -1702,6 +1717,13 @@ impl ConditionalDecoder {
         if let Some(v) = load_linear(l, &format!("{prefix}.time_mlp.linear_2"), true) {
             self.time_mlp_2 = v;
         }
+        // Meanflow mixer: optional — the standard checkpoint has no such
+        // key, so check directly instead of recording it as missing.
+        if let Ok(t) = l.w.get_f32(&format!("{prefix}.time_embed_mixer.weight")) {
+            if let Ok(lin) = Linear::new(t, None) {
+                self.time_embed_mixer = Some(lin);
+            }
+        }
         for (i, stage) in self.down_blocks.iter_mut().enumerate() {
             stage.load(l, &format!("{prefix}.down_blocks.{i}"));
         }
@@ -1734,6 +1756,28 @@ impl ConditionalDecoder {
         self.time_mlp_2.forward(&h2)
     }
 
+    /// Meanflow mixed time embedding (`decoder.py:forward`, meanflow
+    /// branch): `mixer(cat([time_mlp(sinusoidal(t)),
+    /// time_mlp(sinusoidal(r))]))` → [B, 1024]. With the upstream
+    /// `[I | 0]` init this returns the `t` embedding unchanged.
+    pub fn time_embed_mixed(&self, t: &[f32], r: &[f32]) -> Result<Tensor> {
+        let mixer = self.time_embed_mixer.as_ref().ok_or_else(|| {
+            ChatterboxError::Other(
+                "ConditionalDecoder has no time_embed_mixer (not a meanflow checkpoint)".into(),
+            )
+        })?;
+        let te = self.time_embed(t)?;
+        let re = self.time_embed(r)?;
+        let d = te.shape[1];
+        let mut data = Vec::with_capacity(te.data.len() * 2);
+        for bi in 0..te.shape[0] {
+            data.extend_from_slice(&te.data[bi * d..(bi + 1) * d]);
+            data.extend_from_slice(&re.data[bi * d..(bi + 1) * d]);
+        }
+        let cat = Tensor::new(vec![te.shape[0], 2 * d], data)?;
+        cat.matmul_last(&mixer.weight.transpose2d()?)
+    }
+
     /// Full upstream forward: x [B, 80, T] (current mel), mu [B, 80, T]
     /// (encoder output), spks [B, 80] (optional, zeroed rows = uncond),
     /// cond [B, 80, T] (optional, prompt mel), t scalar → dx/dt [B, 80, T].
@@ -1751,8 +1795,44 @@ impl ConditionalDecoder {
                 x.shape, mu.shape
             )));
         }
-        let (b, _c, tt) = (x.shape[0], x.shape[1], x.shape[2]);
+        let b = x.shape[0];
         let t_emb = self.time_embed(&vec![t; b])?;
+        self.forward_with_t_emb(x, mu, spks, cond, &t_emb)
+    }
+
+    /// Meanflow forward (`decoder.py:forward` with `r` given): same as
+    /// `forward` but the time embedding is the mixed `(t, r)` embedding.
+    /// `r` is the end time of the current Euler interval.
+    pub fn forward_meanflow(
+        &self,
+        x: &Tensor,
+        mu: &Tensor,
+        spks: Option<&Tensor>,
+        cond: Option<&Tensor>,
+        t: f32,
+        r: f32,
+    ) -> Result<Tensor> {
+        if x.ndim() != 3 || mu.ndim() != 3 || x.shape != mu.shape {
+            return Err(ChatterboxError::Shape(format!(
+                "ConditionalDecoder needs x == mu [B,80,T], got {:?} vs {:?}",
+                x.shape, mu.shape
+            )));
+        }
+        let b = x.shape[0];
+        let t_emb = self.time_embed_mixed(&vec![t; b], &vec![r; b])?;
+        self.forward_with_t_emb(x, mu, spks, cond, &t_emb)
+    }
+
+    /// Shared U-Net body given a precomputed [B, 1024] time embedding.
+    fn forward_with_t_emb(
+        &self,
+        x: &Tensor,
+        mu: &Tensor,
+        spks: Option<&Tensor>,
+        cond: Option<&Tensor>,
+        t_emb: &Tensor,
+    ) -> Result<Tensor> {
+        let (b, _c, tt) = (x.shape[0], x.shape[1], x.shape[2]);
         // Pack: [x, mu] (+ spks repeated) (+ cond) → [B, 320, T].
         let mut packed = cat_channels(x, mu)?;
         if let Some(spks) = spks {
@@ -1791,7 +1871,7 @@ impl ConditionalDecoder {
         let mut x = packed;
         let mut hiddens: Vec<Tensor> = Vec::new();
         for stage in &self.down_blocks {
-            x = stage.resnet.forward(&x, &t_emb)?;
+            x = stage.resnet.forward(&x, t_emb)?;
             let mut xt = transpose_bct(&x)?;
             for blk in &stage.transformers {
                 xt = blk.forward(&xt)?;
@@ -1801,7 +1881,7 @@ impl ConditionalDecoder {
             x = stage.sample(&x)?;
         }
         for (resnet, transformers) in &self.mid_blocks {
-            x = resnet.forward(&x, &t_emb)?;
+            x = resnet.forward(&x, t_emb)?;
             let mut xt = transpose_bct(&x)?;
             for blk in transformers {
                 xt = blk.forward(&xt)?;
@@ -1830,7 +1910,7 @@ impl ConditionalDecoder {
                 x.clone()
             };
             x = cat_channels(&x_trim, &skip)?;
-            x = stage.resnet.forward(&x, &t_emb)?;
+            x = stage.resnet.forward(&x, t_emb)?;
             let mut xt = transpose_bct(&x)?;
             for blk in &stage.transformers {
                 xt = blk.forward(&xt)?;
@@ -1932,6 +2012,52 @@ where
         .sub(&dxdt_uncond.mul_scalar(cfg_rate))?;
     let dt = r - t;
     x.add(&dxdt.mul_scalar(dt))
+}
+
+/// Meanflow time-embed mixer with the upstream init
+/// (`utils/intmeanflow.py:get_intmeanflow_time_mixer`): `Linear(2*dims →
+/// dims, bias=False)` with weight `[I | 0]` — the `t` embedding passes
+/// through unchanged and `r` contributes nothing at init; training
+/// (and the shipped meanflow checkpoint) moves it off the diagonal.
+pub fn time_mixer_identity(dims: usize) -> Linear {
+    let mut data = vec![0.0f32; dims * 2 * dims];
+    for i in 0..dims {
+        data[i * 2 * dims + i] = 1.0;
+    }
+    Linear {
+        weight: Tensor::new(vec![dims, 2 * dims], data).unwrap(),
+        bias: None,
+        in_features: 2 * dims,
+        out_features: dims,
+    }
+}
+
+/// Meanflow Euler loop (upstream `flow_matching.py`:
+/// `CausalConditionalCFM.basic_euler`): `z ~ N(0, I)`,
+/// `t_span = linspace(0, 1, steps+1)` with NO cosine remap (cosine is
+/// only applied when `not meanflow`), `steps` Euler steps, NO CFG —
+/// `decoder` is called once per step with `(x, t, r)` and returns a
+/// single `dx/dt`. Turbo uses `steps = 2`.
+pub fn basic_euler<F>(shape: Vec<usize>, steps: usize, rng: &mut Rng, decoder: F) -> Result<Tensor>
+where
+    F: Fn(&Tensor, f32, f32) -> Result<Tensor>,
+{
+    let n: usize = shape.iter().product();
+    let z: Vec<f32> = (0..n).map(|_| rng.next_normal()).collect();
+    let mut x = Tensor::new(shape, z)?;
+    let t_span: Vec<f32> = (0..=steps).map(|i| i as f32 / steps as f32).collect();
+    for i in 0..steps {
+        let (t, r) = (t_span[i], t_span[i + 1]);
+        let dxdt = decoder(&x, t, r)?;
+        if dxdt.shape != x.shape {
+            return Err(ChatterboxError::Shape(format!(
+                "meanflow decoder returned {:?}, expected {:?}",
+                dxdt.shape, x.shape
+            )));
+        }
+        x = x.add(&dxdt.mul_scalar(r - t))?;
+    }
+    Ok(x)
 }
 
 /// Full CFM inference loop (upstream `CausalConditionalCFM.inference`):
@@ -2105,36 +2231,44 @@ impl S3Gen {
             }
         }
 
-        // CFM Euler loop with CFG batch doubling (upstream `solve_euler`):
-        // row 0 = conditional (mu/spks/cond), row 1 = unconditional (zeros).
+        // Meanflow path (Turbo / Nano): `basic_euler`, 2 steps, no CFG,
+        // no cosine remap — single decoder call per step with (t, r).
+        // Standard path: CFG Euler loop (upstream `solve_euler`).
         let mut rng = Rng::new(seed);
         let steps = self.cfg.cfm_steps;
-        let cfg_rate = self.cfg.inference_cfg_rate;
-        let decoder = &self.decoder;
-        let feat = cfm_euler(vec![1, 80, t_mel], steps, cfg_rate, &mut rng, |x, t| {
-            // Build the doubled batch [2, 80, T].
-            let mut x2 = Vec::with_capacity(2 * x.data.len());
-            x2.extend_from_slice(&x.data);
-            x2.extend_from_slice(&x.data);
-            let x2 = Tensor::new(vec![2, 80, t_mel], x2)?;
-            let mut mu2 = Vec::with_capacity(2 * mu.data.len());
-            mu2.extend_from_slice(&mu.data);
-            mu2.extend_from_slice(&vec![0.0; mu.data.len()]);
-            let mu2 = Tensor::new(vec![2, 80, t_mel], mu2)?;
-            let mut spks2 = Vec::with_capacity(2 * spks.data.len());
-            spks2.extend_from_slice(&spks.data);
-            spks2.extend_from_slice(&vec![0.0; spks.data.len()]);
-            let spks2 = Tensor::new(vec![2, 80], spks2)?;
-            let mut cond2 = Vec::with_capacity(2 * conds.data.len());
-            cond2.extend_from_slice(&conds.data);
-            cond2.extend_from_slice(&vec![0.0; conds.data.len()]);
-            let cond2 = Tensor::new(vec![2, 80, t_mel], cond2)?;
-            let dxdt = decoder.forward(&x2, &mu2, Some(&spks2), Some(&cond2), t)?;
-            let n = dxdt.data.len() / 2;
-            let cond_dx = Tensor::new(vec![1, 80, t_mel], dxdt.data[..n].to_vec())?;
-            let uncond_dx = Tensor::new(vec![1, 80, t_mel], dxdt.data[n..].to_vec())?;
-            Ok((cond_dx, uncond_dx))
-        })?;
+        let feat = if self.cfg.meanflow {
+            let decoder = &self.decoder;
+            basic_euler(vec![1, 80, t_mel], steps, &mut rng, |x, t, r| {
+                decoder.forward_meanflow(x, &mu, Some(&spks), Some(&conds), t, r)
+            })?
+        } else {
+            let cfg_rate = self.cfg.inference_cfg_rate;
+            let decoder = &self.decoder;
+            cfm_euler(vec![1, 80, t_mel], steps, cfg_rate, &mut rng, |x, t| {
+                // Build the doubled batch [2, 80, T].
+                let mut x2 = Vec::with_capacity(2 * x.data.len());
+                x2.extend_from_slice(&x.data);
+                x2.extend_from_slice(&x.data);
+                let x2 = Tensor::new(vec![2, 80, t_mel], x2)?;
+                let mut mu2 = Vec::with_capacity(2 * mu.data.len());
+                mu2.extend_from_slice(&mu.data);
+                mu2.extend_from_slice(&vec![0.0; mu.data.len()]);
+                let mu2 = Tensor::new(vec![2, 80, t_mel], mu2)?;
+                let mut spks2 = Vec::with_capacity(2 * spks.data.len());
+                spks2.extend_from_slice(&spks.data);
+                spks2.extend_from_slice(&vec![0.0; spks.data.len()]);
+                let spks2 = Tensor::new(vec![2, 80], spks2)?;
+                let mut cond2 = Vec::with_capacity(2 * conds.data.len());
+                cond2.extend_from_slice(&conds.data);
+                cond2.extend_from_slice(&vec![0.0; conds.data.len()]);
+                let cond2 = Tensor::new(vec![2, 80, t_mel], cond2)?;
+                let dxdt = decoder.forward(&x2, &mu2, Some(&spks2), Some(&cond2), t)?;
+                let n = dxdt.data.len() / 2;
+                let cond_dx = Tensor::new(vec![1, 80, t_mel], dxdt.data[..n].to_vec())?;
+                let uncond_dx = Tensor::new(vec![1, 80, t_mel], dxdt.data[n..].to_vec())?;
+                Ok((cond_dx, uncond_dx))
+            })?
+        };
 
         // Strip the prompt region; return [1, T_mel_gen, 80].
         let mel_len2 = t_mel - mel_len1;
@@ -2308,6 +2442,73 @@ mod tests {
         let y = dec.forward(&x, &mu, Some(&spks), Some(&cond), 0.3).unwrap();
         assert_eq!(y.shape, vec![1, 80, 4]);
         assert!(y.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn time_mixer_identity_init() {
+        // [I | 0]: mixer(cat([t, r])) == t, r contributes nothing.
+        let mixer = time_mixer_identity(4);
+        assert_eq!(mixer.weight.shape, vec![4, 8]);
+        assert!(mixer.bias.is_none());
+        let cat = Tensor::new(vec![1, 8], vec![1.0, 2.0, 3.0, 4.0, 9.0, 8.0, 7.0, 6.0]).unwrap();
+        let out = cat
+            .matmul_last(&mixer.weight.transpose2d().unwrap())
+            .unwrap();
+        assert_eq!(out.data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn basic_euler_two_steps_no_cosine() {
+        // dx/dt = 1 constant, t_span linspace(0,1,3) = [0, 0.5, 1]:
+        // x = z + 0.5 + 0.5 = z + 1 (no cosine remap would change the
+        // step sizes to 0.293/0.707).
+        let mut rng = Rng::new(3);
+        let shape = vec![1, 2, 2];
+        let x = basic_euler(shape, 2, &mut rng, |_x, t, r| {
+            assert!((r - t - 0.5).abs() < 1e-6, "step {t} -> {r}");
+            Ok(Tensor::ones(vec![1, 2, 2]))
+        })
+        .unwrap();
+        assert_eq!(x.shape, vec![1, 2, 2]);
+        assert!(x.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn forward_meanflow_matches_forward_with_identity_mixer() {
+        // With the [I | 0] mixer, mixed(t, r) == plain(t), so
+        // forward_meanflow(x, t, r) == forward(x, t) for any r.
+        let dec = ConditionalDecoder::random(small_cfg(), 21);
+        let x = Tensor::rand(vec![1, 80, 4], 2, -0.1, 0.1);
+        let mu = Tensor::rand(vec![1, 80, 4], 3, -0.1, 0.1);
+        let spks = Tensor::rand(vec![1, 80], 4, -0.1, 0.1);
+        let cond = Tensor::rand(vec![1, 80, 4], 5, -0.1, 0.1);
+        let a = dec.forward(&x, &mu, Some(&spks), Some(&cond), 0.3).unwrap();
+        let b = dec
+            .forward_meanflow(&x, &mu, Some(&spks), Some(&cond), 0.3, 0.9)
+            .unwrap();
+        assert_eq!(a.shape, b.shape);
+        for (u, v) in a.data.iter().zip(b.data.iter()) {
+            assert!((u - v).abs() < 1e-5, "{u} vs {v}");
+        }
+    }
+
+    #[test]
+    fn tokens_to_mel_meanflow_tiny() {
+        // Same end-to-end shape as the standard path, but 2 meanflow
+        // steps and no CFG batch doubling.
+        let mut cfg = small_cfg();
+        cfg.cfm_steps = 2;
+        cfg.meanflow = true;
+        let s3gen = S3Gen::random(cfg, 77);
+        assert!(s3gen.decoder.time_embed_mixer.is_some());
+        let ref_dict = RefDict {
+            prompt_token: vec![1234],
+            prompt_feat: Tensor::rand(vec![1, 2, 80], 8, -0.5, 0.5),
+            embedding: Tensor::rand(vec![1, 192], 9, -0.1, 0.1),
+        };
+        let mel = s3gen.tokens_to_mel_seeded(&[5678], &ref_dict, 123).unwrap();
+        assert_eq!(mel.shape, vec![1, 2, 80]);
+        assert!(mel.data.iter().all(|v| v.is_finite()));
     }
 
     #[test]

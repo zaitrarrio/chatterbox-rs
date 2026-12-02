@@ -6,15 +6,15 @@ with zero-shot voice cloning: text → T3 (Llama-520M) → speech tokens
 (25 tok/s) → S3Gen (Conformer + conditional flow matching) → 80-bin mel →
 HiFT vocoder → 24 kHz WAV.
 
-> **v0.2 implements every stubbed module from v0.1.** Conformer encoder
-> (ESPnet rel-pos attention), Conditional CFM U-Net decoder, S3TokenizerV2
-> conv/attention encoder, HiFT upsample stack, CAMPPlus x-vector, wasm
-> async WebGPU readback, and cudarc elementwise kernels are all real
-> forwards now, tested on CPU with tiny random weights and with their
-> weight keys verified against the live checkpoint headers. The full
-> `synthesize` path with real weights is runnable end-to-end (see
-> "Verification"); remaining stubs are listed below and fail loudly,
-> never fake audio.
+> **v0.3 adds Chatterbox Turbo** (`--model turbo`, GPT-2-medium T3 +
+> 2-step meanflow S3Gen) and Nano (`--model nano`, GPT-2-small) through
+> the same path: hand-rolled GPT-2 BPE tokenizer, `inference_turbo`
+> generation, `time_embed_mixer` + `basic_euler`, Turbo conditioning
+> (ref > 5 s, 375-token prompt, −27 LUFS). Proven end-to-end against
+> the real Turbo weights on Dec 2, 2026 (see `VERIFICATION.md`).
+> Nano is implemented but **not yet run against real Nano weights**.
+> v0.3 also fixes a KV-cache time/head layout bug that affected v0.2's
+> Llama path (see `VERIFICATION.md`).
 
 ## Stack decision (read first)
 
@@ -45,19 +45,26 @@ from the user's earlier projects (see `docs/REUSE.md`).
 
 ## Wasm size budget
 
-**Target: < 3 MB gzipped.** Measured v0.2 (Dec 2, 2026):
+**Target: < 3 MB gzipped.** Measured v0.3 (Dec 2, 2026):
 
 | Artifact | Bytes | Gzipped |
 |---|---|---|
-| `chatterbox_wasm.wasm` (release, `cargo build --target wasm32-unknown-unknown`) | 572,399 | — |
-| `web/pkg/chatterbox_wasm_bg.wasm` (after `wasm-bindgen --target web`) | 125,291 | 53,495 |
+| `chatterbox_wasm.wasm` (release, `cargo build --target wasm32-unknown-unknown`) | 585,409 | — |
+| `web/pkg/chatterbox_wasm_bg.wasm` (after `wasm-bindgen --target web`, via `wasm-pack build --target web --release`) | 136,683 | 57,279 |
+| same, after `wasm-opt -Oz` (binaryen 130, extracted with `curl` — see below) | 121,012 | 55,869 |
 
-Well under budget (up from v0.1's 107,638 / 46,948 as the Conformer,
-U-Net, HiFT, CAMPPlus and async-backend modules landed). `wasm-opt` is
-unavailable on this VM (`wasm-pack build` fails downloading binaryen —
-GitHub releases blocked by the egress proxy), so the `-Oz` number is not
-yet measured — CI installs it and reports both; the budget check in CI
-gates on the gzipped `_bg.wasm`.)
+Well under budget (up from v0.2's 125,291 / 53,495 as the GPT-2 T3,
+BPE tokenizer, meanflow and Turbo pipeline landed). `wasm-pack`'s
+built-in wasm-opt step is disabled in
+`crates/chatterbox-wasm/Cargo.toml`
+(`[package.metadata.wasm-pack.profile.release] wasm-opt = false`)
+because `wasm-pack` cannot download binaryen on this VM (GitHub
+releases blocked by the egress proxy; `curl` works — binaryen 130 was
+extracted to a scratch dir, used once, then removed). The extracted
+`wasm-opt` needs `--enable-bulk-memory` on this output (the wasm
+uses `memory.copy`/`memory.fill` but `strip = true` drops the
+`target_features` section that would declare it). Run it as:
+`wasm-opt --enable-bulk-memory -Oz web/pkg/chatterbox_wasm_bg.wasm`.
 Levers: no framework, `opt-level=3` + `lto="fat"` + `codegen-units=1` +
 `strip=true`, `panic="abort"` on wasm, minimal wasm deps.
 
@@ -79,9 +86,13 @@ wasm-bindgen --target web --out-dir web/pkg \
 python3 -m http.server --directory web 8000   # open http://localhost:8000
 ```
 
-Requires Rust 1.99.1 stable. `wasm-pack` is broken against cargo 1.99 —
-do not use it; build wasm with `cargo build` + the `wasm-bindgen` CLI
-(0.2.130, must match the crate version).
+Requires Rust 1.99.1 stable. `wasm-pack build --target web --release`
+works (v0.3) but its built-in wasm-opt step fails downloading binaryen
+on this VM — it is disabled via
+`[package.metadata.wasm-pack.profile.release] wasm-opt = false` in the
+wasm crate; run the extracted `wasm-opt --enable-bulk-memory -Oz`
+manually (see "Wasm size budget"). `wasm-bindgen` CLI 0.2.130 must
+match the crate version.
 
 ## Weights
 
@@ -101,6 +112,42 @@ chatterbox-rs synthesize --text "Hello world" --voice ref.wav --out out.wav
 
 Without weights, `synthesize` fails with a clear error telling you to run
 `download` — it never produces fake audio.
+
+### Turbo / Nano (`--model turbo|nano`)
+
+```sh
+chatterbox-rs download --model turbo   # ~3.9 GB into ./weights-turbo
+chatterbox-rs download --model nano    # ~3.0 GB into ./weights-nano
+chatterbox-rs synthesize --model turbo --text "Hello world" \
+    --voice ref.wav --out out.wav      # ref MUST be > 5 s
+```
+
+Turbo files (HF `ResembleAI/chatterbox-turbo`, all sizes verified on
+download Dec 2, 2026): `t3_turbo_v1.safetensors` (1,915,480,052 B),
+`s3gen_meanflow.safetensors` (1,064,875,036 B),
+`s3gen.safetensors` (1,056,484,620 B, same blob as standard),
+`ve.safetensors` (5,695,784 B), `vocab.json` (999,186 B),
+`merges.txt` (456,318 B), `tokenizer_config.json` (3,878 B),
+`conds.pt` (169,454 B, downloaded, never parsed). Nano replaces only
+the T3 file with `t3_nano_v1.safetensors` (869,899,204 B, HF
+`ResembleAI/chatterbox-nano`) and reuses the Turbo meanflow + S3Gen +
+voice-encoder files. `download --model turbo --dry-run` lists the set
+without fetching; the CLI's own `download` uses ureq/rustls and fails
+on this VM (egress-proxy MITM CA not trusted) — use `curl`, or the
+`download-turbo.sh` script in the repo root, which downloads with
+`curl -C -` and verifies sizes. Turbo conditioning: the reference is
+loudness-normalized to −27 LUFS (RMS approximation, see
+`crates/chatterbox-core/src/turbo.rs`), truncated to 15 s / 375 prompt
+tokens, and must be longer than 5 s — a shorter clip fails with
+`Audio prompt must be longer than 5 seconds!`. `cfg_weight` /
+`emotion_adv` / `min_p` are warned about and forced to 0 in the Turbo
+path, matching upstream (`tts_turbo.py` warns they are unsupported).
+
+**Correction to the v0.3 task note:** the Turbo conditioning prefix is
+up to **376 tokens**, not 1 — 1 speaker token + up to 375 raw prompt
+embeddings (`tts_turbo.py:prepare_conditionals` + `cond_enc.py`);
+the "1 token" in `docs/UPSTREAM.md` §3.3 means 1 speaker token plus
+the prompt. Implemented as 376.
 
 ## What works in v0.2
 
@@ -159,14 +206,67 @@ Without weights, `synthesize` fails with a clear error telling you to run
   via `map_async` + a std-only future — no new deps).
 - **CLI** — `synthesize` / `download` (ureq, progress, dry-run) / `info`.
 
+## What works in v0.3 (Turbo)
+
+- **GPT-2 T3** (`t3_gpt2.rs`) — GPT-2-medium (Turbo: hidden 1024, 24
+  layers, 16 heads) and GPT-2-small (Nano: 768, 12 layers, 12 heads),
+  fused QKV `c_attn` + `c_proj`, GELU-new, learned `wpe` positions
+  (no RoPE, no Perceiver, no CFG in T3), `text_emb`/`speech_emb`,
+  `speech_head` with bias, `cond_enc.spkr_enc`. Weight keys verified
+  against the real `t3_turbo_v1.safetensors` header (299 keys):
+  `c_attn`/`c_fc`/`c_proj` weights are stored **transposed** (`[in,
+  out]`, Conv1D convention) and are transposed at load; `speech_head`
+  / `text_head` / `spkr_enc` are standard `[out, in]`. `tfmr.wte`
+  exists in the file but is never loaded (deleted upstream).
+  `generate_turbo` mirrors `inference_turbo` (`models/t3/t3.py:393`):
+  raw BPE text tokens (no markers), SOS, KV-cached steps, stop on EOS
+  6562, filter `>= 6561`, append 3× `S3GEN_SIL` (4299),
+  `max_gen_len` 1000. Sampling is temperature → top-k → top-p →
+  repetition penalty, no min_p (`sampling.rs`).
+- **GPT-2 BPE tokenizer** (`tokenizer.rs`) — hand-rolled, no new deps:
+  `vocab.json` + `merges.txt` + `added_tokens.json`, GPT-2
+  byte-to-unicode map, regex-approximating pre-tokenizer, BPE by rank.
+  Verified against the real Turbo vocab: `"Hello world."` →
+  `[15496, 995, 13]`, round-trip decode. Turbo `punc_norm` matches
+  `tts_turbo.py` exactly (including the double space after `…` →
+  `, `, which upstream does not re-collapse).
+- **Meanflow S3Gen** (`s3gen.rs`) — `time_embed_mixer`
+  (`Linear(2048→1024, bias=False)`, `[I|0]` init per
+  `utils/intmeanflow.py`) loaded from
+  `flow.decoder.estimator.time_embed_mixer.weight` `[1024, 2048]`
+  (verified in the real `s3gen_meanflow.safetensors` header, 2,491
+  keys; the only other meanflow-only key is the `tokenizer.window`
+  buffer, ignored). `basic_euler`: 2 steps, `t_span` linspace(0,1,3),
+  **no cosine** in meanflow mode, `x += (r−t)·dxdt`. The standard
+  10-step cosine Euler + CFG path is unchanged and still tested.
+- **Turbo pipeline** (`turbo.rs`) — `prepare_conditionals` from a
+  reference WAV (> 5 s enforced, 16 kHz / 24 kHz resampling, −27 LUFS
+  RMS-approx normalization, first 15 s → ≤ 375 S3 prompt tokens,
+  VoiceEncoder over the full clip, `emotion_adv` 0.0), then
+  `generate` → `tokens_to_mel` (meanflow) → HiFT → `trim_fade`.
+- **Weights + CLI** (`weights.rs`, `main.rs`) — `--model
+  standard|turbo|nano` on `download` / `synthesize` / `info`;
+  `--weights` defaults to `weights` / `weights-turbo` /
+  `weights-nano`; `download` verifies byte counts against the
+  manifest and bails on mismatch.
+- **KV-cache bug fix** (`nn.rs`) — `k_tensor()`/`v_tensor()` returned
+  the cache declared as `[batch, heads, seq, head_dim]` while appends
+  are stored `[seq, batch, heads, head_dim]`, swapping time and head
+  axes. Caught by the GPT-2 prefill/step equivalence test (layer-0
+  outputs differed by 0.0175 between a 5-token and a 4-token prefill);
+  after the transpose fix, agreement is exact. **This also affected
+  v0.2's Llama path** — standard generation before v0.3 attended to
+  mixed head/time keys. All v0.2 probe numbers were measured with the
+  bug present; v0.3's Turbo probe numbers below are post-fix.
+
 ## What is still stubbed (and why)
 
 | Piece | Status | Why / next step |
 |---|---|---|
 | `conds.pt` built-in voices | not parsed | torch pickle; use a reference WAV |
 | Perth watermark | omitted | separate model; outputs are unwatermarked |
-| wasm `synthesize` weight-fetch path | stub | weights are 3.19 GB; needs URL-prefix fetch + IndexedDB/OPFS caching (v0.3). The async readback it would use is implemented; native `synthesize` works with downloaded weights. |
-| Meanflow / Turbo mode | not implemented | separate 2-step no-CFG inference mode in upstream; out of v0.2 scope |
+| wasm `synthesize` weight-fetch path | stub | weights are 3.19 GB (standard) / 3.9 GB (turbo); needs URL-prefix fetch + IndexedDB/OPFS caching (v0.3). The async readback it would use is implemented; native `synthesize` works with downloaded weights. |
+| Nano real-weights run | not run | `t3_nano_v1.safetensors` not downloaded; Nano shares the Turbo GPT-2 + meanflow path and is unit-tested with tiny weights, but has no real-weights probe yet |
 | Long-audio tokenizer sliding window (>30 s) | truncates | `tokenize_wav` truncates to `max_len`; upstream's mixed-batch sliding window is not ported |
 | Quantized weight storage | loader not wired | `quant.rs` exists; future work |
 | Padded-batch / chunk masks | all-ones no-ops | B=1 exact-length is upstream's only inference path |
@@ -178,33 +278,40 @@ in the tree.
 ## Tests
 
 ```sh
-cargo test --workspace   # 113 passed, 1 ignored (real-weights e2e)
+cargo test --workspace   # 132 passed, 1 ignored (real-weights e2e)
 ```
 
-- 90 unit tests in core (FFT vs naive DFT, mel shapes, FSQ bounds, Q8
+- 107 unit tests in core (FFT vs naive DFT, mel shapes, FSQ bounds, Q8
   round-trip, T3 prefill/logits shapes, CFG generate termination,
-  Conformer / rel-pos / U-Net / HiFT / CAMPPlus / Perceiver shapes, …).
+  Conformer / rel-pos / U-Net / HiFT / CAMPPlus / Perceiver shapes,
+  GPT-2 block + prefill/step agreement + `generate_turbo`
+  termination, BPE round-trip + Turbo `punc_norm`, meanflow mixer
+  identity + 2-step `basic_euler`, Turbo conditioning incl. > 5 s
+  enforcement and 375-token truncation, …).
 - Integration: tokenizer fixture round-trip (tiny synthetic WordLevel
   `tokenizer.json`), config fixture deserialization, module shape tests,
   golden WAV-header test (RIFF bytes + hound round-trip), CLI `--help`
   smoke tests + no-weights failure test.
 - `synthesize_real_weights` is `#[ignore]`d: needs `chatterbox-rs
   download` + `CHATTERBOX_WEIGHTS` / `CHATTERBOX_REF_WAV` set.
-  Run with `cargo test -- --ignored`. The pipeline itself was proven
-  end-to-end against the real weights on Dec 2, 2026 (see
-  `VERIFICATION.md`): stage probe loads in 16 s, prepares
-  conditionals, generates tokens (17 s/token on the naive CPU engine),
-  runs S3Gen + HiFT and emits finite audio. Full CLI `synthesize` of a
-  short phrase is a ~10–15 min job on this VM; audio quality is still
-  unverified (nobody has listened to a real-voice phrase yet).
+  Run with `cargo test -- --ignored`. The standard pipeline was proven
+  end-to-end against the real weights on Dec 2, 2026 and the Turbo
+  pipeline the same day (see `VERIFICATION.md`): Turbo stage probe
+  loads in 18 s, prepares conditionals, generates tokens (5.9 s/token
+  on the naive CPU engine), runs meanflow S3Gen (2 steps) + HiFT and
+  emits finite audio. Full CLI `synthesize` of a short phrase is a
+  ~10–15 min job on this VM; audio quality is still unverified
+  (nobody has listened to a real-voice phrase yet).
 
 ## Layout
 
 ```
-crates/chatterbox-core/   model + inference (tensor, nn, t3, conditioning,
-                          s3tokenizer, s3gen, vocoder, sampling, audio,
-                          fft, weights, quant, backend, shaders, pipeline)
+crates/chatterbox-core/   model + inference (tensor, nn, t3, t3_gpt2,
+                          turbo, conditioning, s3tokenizer, s3gen,
+                          vocoder, sampling, audio, fft, weights, quant,
+                          backend, shaders, pipeline)
 crates/chatterbox-cli/    `chatterbox-rs` binary (synthesize/download/info)
+                          + examples/stage_probe_turbo.rs
 crates/chatterbox-wasm/   wasm-bindgen crate (cdylib+rlib, webgpu default)
 docs/UPSTREAM.md          upstream research (architecture, dims, weights)
 docs/ARCHITECTURE.md      engine decisions (why no Burn, backend split)

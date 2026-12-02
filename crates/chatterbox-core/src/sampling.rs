@@ -160,7 +160,43 @@ pub fn apply_top_k(logits: &mut [f32], top_k: usize) {
     }
 }
 
-/// Full logits pipeline (upstream order) + multinomial draw.
+/// Turbo logits pipeline (upstream `T3.inference_turbo`, `t3.py:393`):
+/// temperature → top-k → top-p → repetition penalty — note the order
+/// differs from the English path (repetition penalty LAST here, and
+/// there is no min_p). Returns the sampled token id.
+pub fn sample_token_turbo(
+    logits: &[f32],
+    generated: &[i64],
+    params: SamplingParams,
+    rng: &mut Rng,
+) -> i64 {
+    let mut l = logits.to_vec();
+    if params.temperature > 0.0 && params.temperature != 1.0 {
+        apply_temperature(&mut l, params.temperature);
+    }
+    apply_top_k(&mut l, params.top_k);
+    apply_top_p(&mut l, params.top_p);
+    apply_repetition_penalty(&mut l, generated, params.repetition_penalty);
+    // Softmax + multinomial (temperature 0 still samples from raw logits,
+    // matching HF: no TemperatureLogitsWarper is added for temp == 0).
+    let max = l.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let mut probs: Vec<f32> = l.iter().map(|x| (x - max).exp()).collect();
+    let sum: f32 = probs.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return 0;
+    }
+    for p in probs.iter_mut() {
+        *p /= sum;
+    }
+    let mut u = rng.next_f32();
+    for (i, p) in probs.iter().enumerate() {
+        u -= p;
+        if u <= 0.0 {
+            return i as i64;
+        }
+    }
+    (probs.len() - 1) as i64
+}
 /// Returns the sampled token id. `generated` is the history for the
 /// repetition penalty (prompt + generated so far, upstream passes the full
 /// generated sequence).

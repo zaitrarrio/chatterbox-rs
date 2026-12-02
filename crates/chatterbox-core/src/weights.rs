@@ -169,20 +169,89 @@ impl MmapWeights {
     }
 }
 
+/// Model variant for weight manifests / downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    Standard,
+    Turbo,
+    Nano,
+}
+
+impl ModelKind {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "standard" => Ok(ModelKind::Standard),
+            "turbo" => Ok(ModelKind::Turbo),
+            "nano" => Ok(ModelKind::Nano),
+            other => Err(ChatterboxError::Other(format!(
+                "unknown model {other:?} (expected standard, turbo or nano)"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelKind::Standard => "standard",
+            ModelKind::Turbo => "turbo",
+            ModelKind::Nano => "nano",
+        }
+    }
+
+    /// Default weights directory for this model.
+    pub fn default_dir(&self) -> &'static str {
+        match self {
+            ModelKind::Standard => "weights",
+            ModelKind::Turbo => "weights-turbo",
+            ModelKind::Nano => "weights-nano",
+        }
+    }
+}
+
 /// The set of weight files for one English pipeline (upstream
 /// `ResembleAI/chatterbox`), plus where the CLI downloads them.
 #[derive(Debug, Clone)]
 pub struct WeightFiles {
     pub dir: PathBuf,
+    pub model: ModelKind,
 }
 
 impl WeightFiles {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            model: ModelKind::Standard,
+        }
+    }
+
+    pub fn new_for(dir: impl Into<PathBuf>, variant: crate::turbo::TurboVariant) -> Self {
+        Self {
+            dir: dir.into(),
+            model: match variant {
+                crate::turbo::TurboVariant::Turbo => ModelKind::Turbo,
+                crate::turbo::TurboVariant::Nano => ModelKind::Nano,
+            },
+        }
+    }
+
+    pub fn new_model(dir: impl Into<PathBuf>, model: ModelKind) -> Self {
+        Self {
+            dir: dir.into(),
+            model,
+        }
     }
 
     pub fn t3_path(&self) -> PathBuf {
         self.dir.join("t3_cfg.safetensors")
+    }
+
+    /// Turbo / Nano T3 checkpoint path.
+    pub fn t3_turbo_path(&self, variant: crate::turbo::TurboVariant) -> PathBuf {
+        self.dir.join(variant.t3_filename())
+    }
+
+    /// Meanflow S3Gen checkpoint path (Turbo / Nano only).
+    pub fn s3gen_meanflow_path(&self) -> PathBuf {
+        self.dir.join("s3gen_meanflow.safetensors")
     }
     pub fn s3gen_path(&self) -> PathBuf {
         self.dir.join("s3gen.safetensors")
@@ -199,31 +268,102 @@ impl WeightFiles {
 
     /// (file, expected bytes, HF URL) for every English file.
     pub fn manifest() -> Vec<(&'static str, u64, &'static str)> {
+        Self::manifest_for(ModelKind::Standard)
+    }
+
+    /// (file, expected bytes, HF URL) for a model variant.
+    /// Turbo sizes verified against the real HF files 2026-12-02
+    /// (see `docs/UPSTREAM.md` §9); `s3gen.safetensors` and
+    /// `ve.safetensors` are the same blobs as the standard repo.
+    /// `conds.pt` is downloaded for completeness but never required
+    /// (torch pickle; the pipeline takes a reference WAV instead).
+    /// `special_tokens_map.json` / `added_tokens.json` are optional
+    /// tokenizer sidecars and are not in the required manifest.
+    pub fn manifest_for(model: ModelKind) -> Vec<(&'static str, u64, &'static str)> {
+        match model {
+            ModelKind::Standard => vec![
+                (
+                    "t3_cfg.safetensors",
+                    2_129_653_744,
+                    "https://huggingface.co/ResembleAI/chatterbox/resolve/main/t3_cfg.safetensors",
+                ),
+                (
+                    "s3gen.safetensors",
+                    1_056_484_620,
+                    "https://huggingface.co/ResembleAI/chatterbox/resolve/main/s3gen.safetensors",
+                ),
+                (
+                    "ve.safetensors",
+                    5_695_784,
+                    "https://huggingface.co/ResembleAI/chatterbox/resolve/main/ve.safetensors",
+                ),
+                (
+                    "tokenizer.json",
+                    25_470,
+                    "https://huggingface.co/ResembleAI/chatterbox/resolve/main/tokenizer.json",
+                ),
+                (
+                    "conds.pt",
+                    107_374,
+                    "https://huggingface.co/ResembleAI/chatterbox/resolve/main/conds.pt",
+                ),
+            ],
+            ModelKind::Turbo => Self::turbo_manifest(
+                "t3_turbo_v1.safetensors",
+                1_915_480_052,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/t3_turbo_v1.safetensors",
+            ),
+            ModelKind::Nano => Self::turbo_manifest(
+                "t3_nano_v1.safetensors",
+                869_899_204,
+                "https://huggingface.co/ResembleAI/chatterbox-nano/resolve/main/t3_nano_v1.safetensors",
+            ),
+        }
+    }
+
+    /// Shared Turbo/Nano manifest (identical files except the T3
+    /// checkpoint, which comes from the variant's own repo).
+    fn turbo_manifest(
+        t3_name: &'static str,
+        t3_size: u64,
+        t3_url: &'static str,
+    ) -> Vec<(&'static str, u64, &'static str)> {
         vec![
+            (t3_name, t3_size, t3_url),
             (
-                "t3_cfg.safetensors",
-                2_129_653_744,
-                "https://huggingface.co/ResembleAI/chatterbox/resolve/main/t3_cfg.safetensors",
+                "s3gen_meanflow.safetensors",
+                1_064_875_036,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/s3gen_meanflow.safetensors",
             ),
             (
                 "s3gen.safetensors",
                 1_056_484_620,
-                "https://huggingface.co/ResembleAI/chatterbox/resolve/main/s3gen.safetensors",
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/s3gen.safetensors",
             ),
             (
                 "ve.safetensors",
                 5_695_784,
-                "https://huggingface.co/ResembleAI/chatterbox/resolve/main/ve.safetensors",
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/ve.safetensors",
             ),
             (
-                "tokenizer.json",
-                25_470,
-                "https://huggingface.co/ResembleAI/chatterbox/resolve/main/tokenizer.json",
+                "vocab.json",
+                999_186,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/vocab.json",
+            ),
+            (
+                "merges.txt",
+                456_318,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/merges.txt",
+            ),
+            (
+                "tokenizer_config.json",
+                3_878,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/tokenizer_config.json",
             ),
             (
                 "conds.pt",
-                107_374,
-                "https://huggingface.co/ResembleAI/chatterbox/resolve/main/conds.pt",
+                169_454,
+                "https://huggingface.co/ResembleAI/chatterbox-turbo/resolve/main/conds.pt",
             ),
         ]
     }
@@ -234,7 +374,7 @@ impl WeightFiles {
     /// a torch pickle the pipeline never parses (v0.1 takes a reference
     /// WAV instead), so its absence must not block synthesis.
     pub fn missing(&self) -> Vec<(&'static str, u64, &'static str)> {
-        Self::manifest()
+        Self::manifest_for(self.model)
             .into_iter()
             .filter(|(name, _, _)| *name != "conds.pt" && !self.dir.join(name).exists())
             .collect()

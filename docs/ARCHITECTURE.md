@@ -157,3 +157,55 @@ Known caveats (v0.2 integration, Dec 2, 2026):
 - **`weights::get_weight_norm_fused` now understands the checkpoint's
   `parametrizations` weight-norm format** (v0.1 looked only for legacy
   `weight_g`/`weight_v`, which do not exist in `s3gen.safetensors`).
+
+### 8. Turbo (v0.3) — GPT-2 T3 + meanflow S3Gen + GPT-2 BPE
+
+Upstream: `tts_turbo.py`, `models/t3/t3.py` (`inference_turbo`, line
+393), `models/t3/modules/cond_enc.py`, `models/s3gen/flow_matching.py`
+(`basic_euler`), `models/s3gen/utils/intmeanflow.py`
+(`get_intmeanflow_time_mixer`). The `t3_turbo_v1.yaml` training dump
+is NOT trusted (it says `speech_cond_prompt_len` 250; the code says
+375).
+
+- **GPT-2 T3** (`t3_gpt2.rs`): GPT-2-medium for Turbo, GPT-2-small for
+  Nano. Fused QKV `c_attn`, learned `wpe` positions, pre-norm blocks,
+  GELU-new, `speech_head` with bias. No RoPE, no Perceiver, no CFG in
+  T3, no `min_p`, no emotion. The checkpoint stores Conv1D weights
+  transposed (`c_attn` `[1024, 3072]`, `c_fc` `[1024, 4096]`,
+  `mlp.c_proj` `[4096, 1024]` = `[in, out]`); the loader transposes
+  the four block weights — the square `c_proj` `[1024, 1024]` would
+  otherwise load silently transposed. `tfmr.wte` is present in the
+  file but never loaded (deleted upstream). Decoding is KV-cached
+  single-step with an absolute-position offset: `nn::sdpa(causal=true)`
+  only masks within the query block, so a 1-token query against a
+  380-token cache needs the offset mask (`causal_attn_offset`).
+- **Conditioning prefix is 376 tokens** (1 speaker + ≤ 375 raw prompt
+  embeddings, un-resampled, no perceiver, no emotion) — not 1, as the
+  v0.3 task note paraphrased it. `tts_turbo.py:prepare_conditionals`
+  + `cond_enc.py` are authoritative.
+- **BPE tokenizer** (`tokenizer.rs`): hand-rolled GPT-2 BPE, no new
+  deps. The pre-tokenizer approximates the GPT-2 regex with char-class
+  scans; Rust Unicode letter/number classes vs the regex engine's are
+  identical for ASCII and may diverge on exotic Unicode. Verified:
+  `"Hello world."` → `[15496, 995, 13]` against the real Turbo vocab.
+- **Meanflow** (`s3gen.rs`): `time_embed_mixer` is
+  `Linear(2048→1024, bias=False)` initialized `[I|0]`; `basic_euler`
+  runs 2 steps over `t_span = linspace(0, 1, 3)` with **no cosine**
+  transform (cosine is the non-meanflow path only) and
+  `x += (r−t)·dxdt`. The standard 10-step cosine + CFG path is
+  untouched. The mixer is loaded only if present in the checkpoint
+  (`contains` check) — the standard `s3gen.safetensors` lacks it and
+  must not count it as missing; the Turbo loader errors if the
+  meanflow checkpoint lacks it.
+- **Loudness normalization is an RMS approximation** (`turbo.rs`):
+  loudness ≈ `20·log10(RMS) − 0.691`, gain to −27 LUFS. pyloudnorm
+  exactness is not required by the spec; the approximation is
+  documented in code. Silent / non-finite input is returned unchanged.
+- **KV-cache time/head bug (fixed in v0.3, `nn.rs`)**: `k_tensor()` /
+  `v_tensor()` declared the cache `[batch, heads, seq, head_dim]`
+  while appends store `[seq, batch, heads, head_dim]`. This swapped
+  time and head axes — v0.2's Llama generation attended to mixed
+  head/time keys. Found by the GPT-2 prefill/step equivalence test
+  (0.0175 diff at layer 0); fixed by transposing in the accessors,
+  agreement now exact. All v0.2 probe numbers were measured with the
+  bug present.

@@ -17,6 +17,13 @@ default = ["webgpu"]
 webgpu = ["chatterbox-core/webgpu"]
 cpu = ["chatterbox-core/cpu"]
 
+# wasm-pack cannot download binaryen on this VM (GitHub release fetch
+# fails through the egress proxy; curl works — see VERIFICATION.md), so
+# disable its built-in wasm-opt step and run the extracted wasm-opt
+# manually: `binaryen-version_130/bin/wasm-opt -Oz web/pkg/*.wasm`.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
 [dependencies]
 chatterbox-core = { path = "../chatterbox-core", default-features = false, features = ["cpu"] }
 serde_json.workspace = true

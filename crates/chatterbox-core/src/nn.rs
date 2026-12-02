@@ -296,17 +296,41 @@ impl KvCache {
     }
 
     /// K as [batch, heads, seq, head_dim] tensor (row-major).
+    ///
+    /// Storage layout is per-step appends: `[seq, batch, heads, head_dim]`
+    /// (each `append` pushes one step's `[batch, heads, head_dim]` block),
+    /// so this transposes time and head axes. (A naive `Tensor` view of
+    /// the stored bytes as `[batch, heads, seq, head_dim]` would swap
+    /// time and head — tokens would attend to the wrong heads' keys at
+    /// the wrong positions, and the causal mask would leak future tokens.
+    /// Found 2026-12-02 by the GPT-2 prefill/step equivalence test:
+    /// layer-0 outputs for tokens 0..3 differed between a 5-token and a
+    /// 4-token prefill.)
     pub fn k_tensor(&self) -> Tensor {
-        Tensor {
-            shape: vec![self.batch, self.num_heads, self.seq_len, self.head_dim],
-            data: self.k.clone(),
-        }
+        self.transpose_time_head(&self.k)
     }
 
     pub fn v_tensor(&self) -> Tensor {
+        self.transpose_time_head(&self.v)
+    }
+
+    /// Stored `[seq, batch, heads, head_dim]` → `[batch, heads, seq, head_dim]`.
+    fn transpose_time_head(&self, data: &[f32]) -> Tensor {
+        let (b, h, t, d) = (self.batch, self.num_heads, self.seq_len, self.head_dim);
+        let mut out = vec![0.0f32; b * h * t * d];
+        for ti in 0..t {
+            for bi in 0..b {
+                for hi in 0..h {
+                    for di in 0..d {
+                        out[((bi * h + hi) * t + ti) * d + di] =
+                            data[((ti * b + bi) * h + hi) * d + di];
+                    }
+                }
+            }
+        }
         Tensor {
-            shape: vec![self.batch, self.num_heads, self.seq_len, self.head_dim],
-            data: self.v.clone(),
+            shape: vec![b, h, t, d],
+            data: out,
         }
     }
 }

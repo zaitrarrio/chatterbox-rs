@@ -7,6 +7,8 @@ upstream-research/
 
 # Downloaded model weights (multi-GB, never commit)
 weights/
+weights-turbo/
+weights-nano/
 *.safetensors
 *.pt
 *.bin
@@ -35,3 +37,4 @@ models/
 web/pkg/
 web/dist/
 pkg/
+pkg-test/
