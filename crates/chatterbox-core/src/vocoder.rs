@@ -58,10 +58,16 @@
 //! `forward` seeds its RNG from wall-clock time; `forward_with_rng` takes
 //! an explicit RNG for deterministic tests.
 //!
-//! Length note: `istft_from_post` returns `(T_post-1)*hop + n_fft` samples
-//! = `480 * T_mel + 16`. Upstream `torch.istft(center=True)` may trim the
-//! center padding to exactly `480 * T_mel`; the 16-sample (0.67 ms) tail
-//! here is inaudible and untested either way — flagged, not guessed.
+//! Length note: `istft_from_post` returns `(T_post-1)*hop` samples
+//! = `480 * T_mel`, matching upstream `torch.istft(center=True)`, which
+//! trims `n_fft/2 = 8` samples from each end of the overlap-add output.
+//! The trim is not cosmetic: the last OLA samples sit where the Hann
+//! window envelope is ~0.0015, so dividing by it amplifies the final
+//! frame ~26× and produced a deterministic 0.21-amplitude click in the
+//! final 2 samples of every file the pipeline wrote (measured Dec 5,
+//! 2026, round-2 noise measurement §11 — byte-identical across Turbo,
+//! Nano and the sine probe). Trimming the 8+8 center-pad samples
+//! removes exactly those under-normalized edge samples.
 
 use crate::config::VocoderConfig;
 use crate::error::{ChatterboxError, Result};
@@ -1294,11 +1300,24 @@ fn time_seeded_rng() -> Rng {
     Rng::new(nanos ^ 0x9e37_79b9_7f4a_7c15)
 }
 
+/// Magnitude/phase → complex bin, upstream `hifigan.py:440,404-413`:
+/// `phase = sin(x)`, `real = mag·cos(phase)`, `imag = mag·sin(phase)`
+/// — the bin is `mag·e^{i·sin(x)}`. (The old code used
+/// `real = mag·√(1−sin²x)`, confusing `sin(phase)` with `sin(x)`;
+/// `√(1−sin²x) = |cos x|` where `cos(sin x)` is needed. Magnitude is
+/// preserved either way; the error is phase incoherence.)
+fn mag_phase_to_complex(mag: f32, phase_raw: f32) -> C32 {
+    let ph = phase_raw.sin();
+    C32::new(mag * ph.cos(), mag * ph.sin())
+}
+
 /// iSTFT for HiFT's conv_post output: magnitude `exp(x[:, :9])`,
 /// phase `sin(x[:, 9:])`, n_fft 16, hop 4.
 /// `post`: [1, 18, T_frames] (9 mag + 9 phase channels) → waveform.
-/// Note: `phase ∈ [−1, 1]` rad, so `cos(phase) = sqrt(1 − sin²(phase)) ≥ 0`
-/// is exact here; upstream computes `mag·cos(phase)` directly.
+/// Returns `(T-1)*hop = 480·T_mel` samples: the overlap-add output is
+/// trimmed by `n_fft/2` on each end, matching upstream
+/// `torch.istft(center=True)` (see the module length note — the trim
+/// also removes the under-normalized edge samples that clicked).
 pub fn istft_from_post(post: &Tensor, cfg: &VocoderConfig) -> Result<Vec<f32>> {
     if post.ndim() != 3 || post.shape[0] != 1 || post.shape[1] != 18 {
         return Err(crate::error::ChatterboxError::Shape(format!(
@@ -1318,14 +1337,18 @@ pub fn istft_from_post(post: &Tensor, cfg: &VocoderConfig) -> Result<Vec<f32>> {
             // output is amplified without bound instead of capped at
             // ln(100) ≈ 4.6.
             let mag = post.data[k * t + ti].exp().min(100.0);
-            let ph = post.data[(9 + k) * t + ti].sin();
-            // magnitude * (cos(phase) + i sin(phase)); upstream stores
-            // phase as sin only and reconstructs via ISTFT magnitude/phase.
-            frame.push(C32::new(mag * (1.0 - ph * ph).sqrt().max(0.0), mag * ph));
+            frame.push(mag_phase_to_complex(mag, post.data[(9 + k) * t + ti]));
         }
         spec.push(frame);
     }
     let wav = istft(&spec, n_fft, cfg.istft_hop);
+    // torch.istft(center=True) trims n_fft/2 samples from each end.
+    let trim = n_fft / 2;
+    let wav = if wav.len() > 2 * trim {
+        wav[trim..wav.len() - trim].to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(wav
         .into_iter()
         .map(|x| x.clamp(-cfg.audio_limit, cfg.audio_limit))
@@ -1474,8 +1497,8 @@ mod tests {
         let mel = Tensor::rand(vec![1, 3, 80], 12, -1.0, 1.0);
         let mut rng = Rng::new(13);
         let wav = gen.forward_with_rng(&mel, &mut rng).unwrap();
-        // (120·3) post frames → (361−1)·4 + 16 = 1456 samples.
-        assert_eq!(wav.len(), 1456);
+        // (120·3) post frames → (361−1)·4 = 1440 samples (center trim).
+        assert_eq!(wav.len(), 1440);
         assert!(wav.iter().all(|&x| x.is_finite() && x.abs() <= 0.99));
     }
 
@@ -1495,7 +1518,7 @@ mod tests {
         let gen = HiftGenerator::new(small_cfg());
         let mel = Tensor::rand(vec![1, 2, 80], 25, -1.0, 1.0);
         let wav = gen.forward_with_rng(&mel, &mut Rng::new(26)).unwrap();
-        assert_eq!(wav.len(), 976);
+        assert_eq!(wav.len(), 960);
         assert!(wav.iter().all(|&x| x.is_finite() && x.abs() <= 0.99));
     }
 
@@ -1504,9 +1527,58 @@ mod tests {
         let cfg = VocoderConfig::default();
         let post = Tensor::rand(vec![1, 18, 10], 5, -1.0, 1.0);
         let wav = istft_from_post(&post, &cfg).unwrap();
-        // (10-1)*4 + 16 = 52 samples.
-        assert_eq!(wav.len(), 52);
+        // (10-1)*4 = 36 samples (torch.istft center=True trim).
+        assert_eq!(wav.len(), 36);
         assert!(wav.iter().all(|&x| x.abs() <= 0.99));
+    }
+
+    #[test]
+    fn phase_reconstruction_spot_values() {
+        // Upstream `hifigan.py:440`: phase = sin(x), bin = mag·e^{i·phase}.
+        // mag 2, x = π/2 → phase = 1 → (2·cos 1, 2·sin 1).
+        let c = mag_phase_to_complex(2.0, std::f32::consts::FRAC_PI_2);
+        assert!((c.re - 2.0 * 1.0f32.cos()).abs() < 1e-6, "re {}", c.re);
+        assert!((c.im - 2.0 * 1.0f32.sin()).abs() < 1e-6, "im {}", c.im);
+        // x = 0 → phase 0 → (mag, 0); x = π → sin π ≈ 0 → (mag, 0).
+        let c = mag_phase_to_complex(3.0, 0.0);
+        assert!((c.re - 3.0).abs() < 1e-6 && c.im.abs() < 1e-6);
+        let c = mag_phase_to_complex(3.0, std::f32::consts::PI);
+        assert!((c.re - 3.0).abs() < 1e-5 && c.im.abs() < 1e-5);
+        // Magnitude is preserved for every phase input (the old
+        // √(1−sin²x) formula also preserved it — the bug was phase only,
+        // so check the phase itself too: x = π/6 → phase = 0.5).
+        for x in [0.3f32, 1.0, 2.0, -0.7, 3.0] {
+            let c = mag_phase_to_complex(2.5, x);
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
+            assert!((mag - 2.5).abs() < 1e-5, "x={x} mag {mag}");
+            let ph = x.sin();
+            assert!((c.re - 2.5 * ph.cos()).abs() < 1e-6, "x={x} re {}", c.re);
+            assert!((c.im - 2.5 * ph.sin()).abs() < 1e-6, "x={x} im {}", c.im);
+        }
+    }
+
+    #[test]
+    fn istft_from_post_has_no_end_click() {
+        // Regression test for the deterministic 0.21 end-click (round-2
+        // measurement §11): a DC-only final frame. Untrimmed, the last
+        // OLA sample divides by the Hann envelope ≈ 0.0015 and the
+        // constant 1/16-per-sample frame blows up to the ±0.99 clamp;
+        // with the center=True trim the tail stays at signal level.
+        let cfg = VocoderConfig::default();
+        let t = 10usize;
+        let mut data = vec![-10.0f32; 18 * t];
+        // Mag channel 0 occupies data[0..t] (layout: channel k at k*t+ti).
+        data[..t].fill(0.0); // exp(0) = 1
+        let post = Tensor::new(vec![1, 18, t], data).unwrap();
+        let wav = istft_from_post(&post, &cfg).unwrap();
+        assert_eq!(wav.len(), 36);
+        let peak = wav.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(peak < 0.2, "peak {peak} — end-click regression");
+        assert!(
+            wav.last().unwrap().abs() < 0.2,
+            "last sample {} — end-click regression",
+            wav.last().unwrap()
+        );
     }
 
     #[test]

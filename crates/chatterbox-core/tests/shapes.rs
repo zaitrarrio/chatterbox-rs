@@ -158,8 +158,8 @@ fn hift_full_vocoder_tiny_mel() {
     let gen = HiftGenerator::random(cfg, 7);
     let mel = Tensor::rand(vec![1, 4, 80], 8, -1.0, 1.0);
     let wav = gen.forward_with_rng(&mel, &mut Rng::new(9)).unwrap();
-    // (120·4) post frames → (481−1)·4 + 16 = 1936 samples @24 kHz.
-    assert_eq!(wav.len(), 1936);
+    // (120·4) post frames → (481−1)·4 = 1920 samples @24 kHz (center trim).
+    assert_eq!(wav.len(), 1920);
     assert!(wav.iter().all(|&x| x.is_finite() && x.abs() <= 0.99));
 }
 

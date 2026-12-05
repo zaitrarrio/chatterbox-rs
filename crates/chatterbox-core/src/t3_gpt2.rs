@@ -529,7 +529,11 @@ impl Gpt2T3 {
                 break;
             }
             if step % 100 == 0 {
-                eprintln!("turbo t3: generated {step} tokens");
+                // Log the token COUNT, not the step index: the old
+                // `generated {step} tokens` printed "0 tokens" at step 0
+                // and nothing else for a 71-token run, which read as a
+                // failure in the synth logs (round-2 measurement §2).
+                eprintln!("turbo t3: generated {} tokens", generated.len());
             }
             let emb = self.speech_emb.forward_ids(&[vec![current]])?;
             let emb = self.add_wpe(&emb, seq_len + step)?;
@@ -547,6 +551,7 @@ impl Gpt2T3 {
         if generated.last() == Some(&S3_EOS) {
             generated.pop();
         }
+        eprintln!("turbo t3: generated {} tokens", generated.len());
         Ok(generated)
     }
 }

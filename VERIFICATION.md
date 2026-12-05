@@ -171,6 +171,179 @@ the hiss is gone, a listen is still the final confirmation.
 - CUDA runtime (no GPU on this VM).
 - WebGPU runtime in a real browser (compile-checked only).
 
+## Round-2 fixes — frontend power placement, HiFT phase, end-click (Dec 5, 2026, cargo/rustc 1.99.1)
+
+Root causes (round-2 audits, full analysis in
+`docs/noise-measurement-2.md`): the two 16 kHz frontends fed |X| where
+upstream squares before the mel, HiFT confused `sin(phase)` with
+`sin(x)`, and the iSTFT kept 16 under-normalized edge samples that
+clicked. No denoiser / gate / compressor / loudness stage was added.
+
+### Fixes (files:lines)
+
+- `crates/chatterbox-core/src/audio.rs` — `power_mel_40`: STFT
+  magnitudes are now squared **before** `apply_mel` (upstream
+  `melspec.py:38-39,42`, `mel_power=2.0`); the post-mel square is
+  gone. `log_mel_128`: magnitudes squared before the mel (upstream
+  `s3tokenizer.py:161`, `stft.abs()**2`) and the last STFT frame is
+  dropped (`[..., :-1]`; absorbed by `tokenize_wav`'s `max_len * 4`
+  truncation for the 6 s prompt — 601 → 600 frames). `log_mel_80_s3gen`
+  is deliberately NOT squared: upstream Matcha-TTS `mel_spectrogram`
+  is a magnitude mel (`sqrt(spec.pow(2).sum(-1) + 1e-9)`), documented
+  in the function comment so nobody "fixes" it later.
+- `crates/chatterbox-core/src/vocoder.rs:1302-1345` — new
+  `mag_phase_to_complex`: `phase = sin(x)`, `real = mag·cos(phase)`,
+  `imag = mag·sin(phase)` (upstream `hifigan.py:440,404-413`); the old
+  `mag·√(1−sin²x)` (`|cos x|` where `cos(sin x)` is needed) is gone.
+  `istft_from_post` now trims `n_fft/2 = 8` samples from each end of
+  the overlap-add output, matching upstream `torch.istft(center=True)`,
+  so output is exactly `480·T_mel` samples (was `480·T_mel + 16`). The
+  trim removes the edge samples whose Hann envelope is ~0.0015 and
+  whose normalization amplified the final frame ~26× into the 0.21
+  end-click. Length-dependent tests updated: `istft_from_post_shape`
+  52 → 36, full-vocoder 1456 → 1440 / 976 → 960, `shapes.rs`
+  1936 → 1920.
+- `crates/chatterbox-core/src/t3_gpt2.rs:532,550` — the T3 progress
+  log printed the step index (`generated 0 tokens` at step 0, then
+  nothing for a 71-token run); it now logs `generated.len()` every
+  100 steps plus a final total. The log now reads `generated 79
+  tokens` (Turbo) / `generated 67 tokens` (Nano).
+- New tests: `power_mel_40_squares_before_mel`,
+  `log_mel_128_squares_before_mel` (independent reference from
+  `stft_mag` + filterbank; the old placement fails by ~52×),
+  `phase_reconstruction_spot_values` (`mag·e^{i·sin x}` values +
+  magnitude preservation), `istft_from_post_has_no_end_click`
+  (DC-only final frame: untrimmed it clamps at ±0.99, trimmed peak
+  < 0.2). `mel_shapes` now asserts `log_mel_128` is exactly 100
+  frames for 1 s (101 STFT frames minus the dropped last one).
+- `docs/ARCHITECTURE.md` — the `istft_from_post` length note now
+  records the center trim and the click mechanism.
+
+### CPU tests — PASS (140 passed, 1 ignored)
+
+`cargo test --workspace`: 140 passed, 0 failed, 1 ignored
+(real-weights e2e). Core lib 115, shapes 12, cli_help 5 (1 ignored),
+tokenizer_fixture 4, config_fixture 2, wav_header 2. Was 136; +4 new
+tests, all listed above.
+
+### Lint / checks — PASS
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --workspace --all-targets`: **0 warnings** (one
+  `needless_range_loop` in the new end-click test was fixed by
+  filling the channel slice instead of indexing it).
+- `cargo check -p chatterbox-core --features cuda`: compiles
+  (runtime NOT verified — no GPU on this VM).
+- `cargo check -p chatterbox-wasm --target wasm32-unknown-unknown`: clean.
+- Wasm size: `target/wasm32-unknown-unknown/release/chatterbox_wasm.wasm`
+  **585,409 B raw, 143,530 B gzipped** — byte-identical to round 2,
+  under the <3 MB budget.
+
+### Full CLI Turbo synth, same voice + text — COMPLETE, LEVEL FIXED, CLICK GONE
+
+```sh
+./target/release/chatterbox-rs synthesize --model turbo \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --voice weights-turbo/ref_real.wav --out weights-turbo/synth_real.wav \
+  --max-tokens 120
+# log: weights-turbo/synth_real.log
+# turbo t3: generated 79 tokens
+# wrote weights-turbo/synth_real.wav (78720 samples @ 24 kHz, 3.28s)
+```
+
+Wall ~14.2 min (850 s). Note: the first attempt was killed by a VM
+runtime restart at ~11.5 min (after T3, before any output was
+written; the old file was untouched). The re-run is deterministic —
+same 79 tokens. Output: 78,720 samples = 480 × 164 mel frames,
+**peak 0.4131, RMS 0.0528, −23.8 LUFS** (round 2: 0.2511 / 0.0254 /
+−30.5 LUFS; reference: 0.4552 / 0.0467 / −24.4 LUFS). Speech-frame
+RMS **0.1003** (round 2: 0.0435; ref 0.0822); gap floor **−76.9
+dBFS** (round 2: −75.8; ref −70.4); speech-vs-gap SNR **57.0 dB**
+(round 2: 48.6; ref 48.7). Gain to match ref speech: **−1.7 dB**
+(round 2: +5.5 dB). End-click: **gone** — last-16 LSB are ±1 count,
+max |last 32| 0.0001 (round 2: 0.2082).
+
+**Transcript (whisper-tiny-int8, same local tooling):** *"Hello world,
+this is a test of the turbo voice."* recovered verbatim at the start,
+then Whisper tiny's usual short-audio hallucination loop continues.
+**Verdict: intelligible.**
+
+### Nano probe re-run — COMPLETE
+
+```sh
+cargo build --release -p chatterbox-cli --examples
+./target/release/examples/stage_probe_turbo --model nano --weights weights-nano \
+  --voice weights-turbo/ref_real.wav \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --max-tokens 120 --out weights-nano/probe_nano.wav
+# log: weights-nano/probe_nano.log
+```
+
+- load 14.70 s; prepare_conditionals 124.24 s (emb `[1, 300, 768]`,
+  **prompt tokens 250** — emb is 300 not 301 this round: the dropped
+  last 128-bin mel frame)
+- T3 generate **56.09 s for 67 tokens (0.84 s/token)**, EOS; all 67
+  valid (< 6561), incl. 1 × 4299 silence mid-phrase (round 2: 71 tokens)
+- S3Gen meanflow (2 steps) 123.59 s, mel `[1, 140, 80]` (was `[1, 148, 80]`)
+- vocoder 167.67 s, **67,200 samples (2.80 s)** = 480 × 140 exactly,
+  finite, **peak 0.2895, RMS 0.0487, −25.0 LUFS** (round 2: 0.3757 /
+  0.0527 / −24.5 LUFS; ref −24.4 LUFS)
+- **Total ≈ 487 s (8.1 min)**. Caveat: the first Nano run of this
+  round used a stale pre-fix example binary (71,056 samples, old
+  `generated 0 tokens` log, byte-identical token list to round 2) and
+  was discarded; the numbers above are from the re-run after
+  `cargo build --release --examples`.
+- **Transcript (whisper-tiny-int8):** *"Hello world, this is a test
+  of the turbo voice."* recovered verbatim at the start, then the
+  usual loop. **Verdict: intelligible.**
+
+### Round-3 metrics (same script family, `docs/measure_noise_round3.py`)
+
+Full table + plots in `docs/noise-measurement-3.md`,
+`docs/noise-spectrograms/metrics_round3.json`. Round-2 files preserved
+as `weights-turbo/synth_real_r2.wav` / `.log` and
+`weights-nano/probe_nano_r2.wav` / `.log`.
+
+| metric | Turbo r3 | Turbo r2 | Nano r3 | Nano r2 | ref_real |
+|---|---|---|---|---|---|
+| Overall RMS | 0.0528 | 0.0254 | 0.0487 | 0.0527 | 0.0467 |
+| Peak | 0.4131 | 0.2511 | 0.2894 | 0.3757 | 0.4552 |
+| Integrated loudness (LUFS) | **−23.8** | −30.5 | −25.0 | −24.5 | −24.4 |
+| Speech RMS, top quartile | 0.1003 | 0.0435 | 0.0882 | 0.0971 | 0.0822 |
+| Gap floor (dBFS) | −76.9 | −75.8 | −75.8 | −77.3 | −70.4 |
+| Speech-vs-gap SNR | 57.0 dB | 48.6 dB | 54.8 dB | 57.1 dB | 48.7 dB |
+| HNR, median voiced frame | **3.4 dB** | 3.9 dB | **4.9 dB** | 1.9 dB | 9.1 dB |
+| Voiced fraction | 0.76 | 0.70 | 0.93 | 0.77 | 0.94 |
+| End-click, max \|last 32\| | **0.0001** | 0.2082 | **0.0002** | 0.2076 | 0.0923 (speech) |
+| Gain to match ref speech | −1.7 dB | +5.5 dB | −0.6 dB | −1.5 dB | — |
+| Gain to −16 LUFS | +7.8 dB (peak 1.01) | +14.5 dB (peak 1.34) | +9.0 dB (peak 0.82) | +8.5 dB (peak 1.00) | +8.4 dB (peak 1.20) |
+
+S3Gen mel vs prompt mel (speech frames, output-audio mel, log units):
+Turbo overall −4.06 vs prompt −4.13 (was −4.62); mid-band deficit
+roughly halved (bands 40–70: −0.63/−0.16 vs −1.16/−0.91), but the top
+band overshot (+1.23 vs +0.58) and band 10–25 went hot (+0.62 vs
++0.09). Nano overall/bands essentially unchanged from round 2.
+
+**HNR, reported honestly: Nano recovered (voiced 1.9 → 4.9 dB,
+voiced fraction 0.93, near the reference's 0.94); Turbo did NOT
+(voiced 3.9 → 3.4 dB, median 2.2 → 1.4 dB), and Turbo's
+speech-frame flatness rose (0.0002 → 0.0058) while Nano's stayed at
+0.0003.** The two models emitted different token sequences this
+round, so HNR is confounded with token content. Since Nano shares
+the vocoder and recovered, the remaining Turbo breathiness is now
+isolated to the Turbo path's tokens/mel, not the shared vocoder.
+Next investigation: vocode the reference's mel (round-2 §13
+follow-up 1) to separate vocoder from tokens/mel.
+
+### Still open after round 3
+
+- Turbo voiced HNR (3.4 dB vs ref 9.1 dB) — the one remaining
+  quality gap.
+- Human listen of a round-3 real-voice phrase (numbers + Whisper
+  transcript only so far).
+- CUDA runtime (no GPU on this VM); WebGPU in a real browser
+  (compile-checked only).
+
 ## v0.3 — Turbo (Dec 2, 2026, cargo/rustc 1.99.1)
 
 ### CPU tests — PASS (132 passed, 1 ignored)

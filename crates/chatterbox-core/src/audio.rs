@@ -184,26 +184,48 @@ pub fn apply_mel(mags: &[Vec<f32>], fb: &[Vec<f32>]) -> Vec<Vec<f32>> {
 
 /// Voice-encoder frontend: 40-bin POWER mel (magnitude²), 16 kHz, center=True.
 /// Returns frames × 40.
+///
+/// Upstream `melspec.py:38-39,42` (`mel_power=2.0`): the STFT magnitudes
+/// are squared **before** the mel filterbank (`spec_magnitudes **= 2`,
+/// then `fb @ spec_magnitudes`). Squaring after the mel — `(Σ fb·|X|)²` —
+/// is a different quantity (~52× too small per bin, measured Dec 2026)
+/// and corrupts the speaker embedding downstream.
 pub fn power_mel_40(signal_16k: &[f32]) -> Vec<Vec<f32>> {
     let n_fft = 400;
     let win = hann_window(n_fft);
     let mags = stft_mag(signal_16k, n_fft, 160, &win, true);
+    let power: Vec<Vec<f32>> = mags
+        .iter()
+        .map(|frame| frame.iter().map(|&x| x * x).collect())
+        .collect();
     let fb = mel_filterbank(16_000, n_fft, 40, 0.0, 8000.0);
-    apply_mel(&mags, &fb)
-        .into_iter()
-        .map(|row| row.into_iter().map(|x| x * x).collect())
-        .collect()
+    apply_mel(&power, &fb)
 }
 
 /// S3TokenizerV2 frontend: 128-bin log-mel, 16 kHz.
 /// `log10(clamp(mel, 1e-10))`, clamp to max−8, then `(x+4)/4`. Returns frames × 128.
+///
+/// Upstream `s3tokenizer.py:161` (`model_v2.py` `log_mel_spectrogram`):
+/// `stft.abs()**2` — the magnitudes are squared **before** the mel
+/// filterbank — and the last STFT frame is dropped (`[..., :-1]`).
+/// Feeding |X| unsquared shifted the mean from upstream's −0.172 to
+/// +0.155 (measured Dec 2026). The dropped last frame is absorbed by
+/// `tokenize_wav`'s `max_len * 4` truncation for the 6 s prompt
+/// (601 → 600 frames, truncated to 600 either way), but it is applied
+/// here so the frontend itself matches upstream for any input length.
 pub fn log_mel_128(signal_16k: &[f32]) -> Vec<Vec<f32>> {
     let n_fft = 400;
     let win = hann_window(n_fft);
     let mags = stft_mag(signal_16k, n_fft, 160, &win, true);
+    let power: Vec<Vec<f32>> = mags
+        .iter()
+        .map(|frame| frame.iter().map(|&x| x * x).collect())
+        .collect();
     let fb = mel_filterbank(16_000, n_fft, 128, 0.0, 8000.0);
-    apply_mel(&mags, &fb)
-        .into_iter()
+    let mut mel = apply_mel(&power, &fb);
+    // Upstream drops the last STFT frame (`stft[..., :-1]`).
+    mel.pop();
+    mel.into_iter()
         .map(|row| {
             let logged: Vec<f32> = row.iter().map(|&x| x.max(1e-10).log10()).collect();
             let max = logged.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
@@ -237,6 +259,11 @@ pub fn reflect_pad(signal: &[f32], pad: usize) -> Vec<f32> {
 /// `(n_fft − hop) / 2` — before the `center=False` STFT, so 10 s of audio
 /// yields 500 frames (50 fps) and the prompt is 250 tokens, not 248.
 /// Returns frames × 80 as a [`Tensor`] (frames, 80).
+///
+/// NOTE: unlike the other two frontends, this one is a **magnitude** mel,
+/// not a power mel — upstream (Matcha-TTS `mel_spectrogram`, which
+/// `mel.py` inherits) does `spec = sqrt(spec.pow(2).sum(-1) + 1e-9)`,
+/// i.e. |X|, then `mel_basis @ spec`, then log. Do NOT square here.
 pub fn log_mel_80_s3gen(signal_24k: &[f32]) -> Tensor {
     let n_fft = 1920;
     let win = hann_window(n_fft);
@@ -321,6 +348,8 @@ mod tests {
         assert!((95..=105).contains(&m40.len()), "frames {}", m40.len());
         let m128 = log_mel_128(&sig);
         assert_eq!(m128[0].len(), 128);
+        // center=True gives 101 STFT frames; upstream drops the last one.
+        assert_eq!(m128.len(), 100, "frames {}", m128.len());
         // log-mel values are in a sane range after (x+4)/4.
         assert!(m128.iter().flatten().all(|&x| x > -3.0 && x < 3.0));
         let sig24: Vec<f32> = (0..24_000)
@@ -340,6 +369,76 @@ mod tests {
             .collect();
         let m80 = log_mel_80_s3gen(&sig24);
         assert_eq!(m80.shape, vec![500, 80]);
+    }
+
+    #[test]
+    fn power_mel_40_squares_before_mel() {
+        // Regression test for the round-2 frontend fix (upstream
+        // `melspec.py`: `spec_magnitudes **= 2` then `fb @ spec`).
+        // Reference computed independently from `stft_mag` + the shared
+        // filterbank: Σ fb·|X|². The old placement, (Σ fb·|X|)², is
+        // ~52× smaller per bin on a narrowband signal (median ratio
+        // 0.019 measured Dec 2026), so it fails this by a wide margin.
+        let sig: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let got = power_mel_40(&sig);
+        let win = hann_window(400);
+        let mags = stft_mag(&sig, 400, 160, &win, true);
+        let fb = mel_filterbank(16_000, 400, 40, 0.0, 8000.0);
+        let power: Vec<Vec<f32>> = mags
+            .iter()
+            .map(|f| f.iter().map(|&x| x * x).collect())
+            .collect();
+        let want = apply_mel(&power, &fb);
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want.iter()) {
+            for (a, b) in g.iter().zip(w.iter()) {
+                let tol = 1e-4 * b.abs().max(1.0);
+                assert!((a - b).abs() <= tol, "got {a} want {b}");
+            }
+        }
+        // And it must NOT equal the old placement.
+        let old = apply_mel(&mags, &fb)
+            .into_iter()
+            .map(|row| row.into_iter().map(|x| x * x).collect::<Vec<f32>>())
+            .collect::<Vec<_>>();
+        let peak_got = got.iter().flatten().fold(0.0f32, |a, &b| a.max(b));
+        let peak_old = old.iter().flatten().fold(0.0f32, |a, &b| a.max(b));
+        assert!(
+            peak_got > 10.0 * peak_old,
+            "peak got {peak_got} vs old-placement {peak_old}"
+        );
+    }
+
+    #[test]
+    fn log_mel_128_squares_before_mel() {
+        // Same placement rule for the tokenizer frontend (upstream
+        // `s3tokenizer.py:161`: `stft.abs()**2` then mel, then log10).
+        // Undo the log10/(x+4)/4 scaling on one frame and compare
+        // against Σ fb·|X|² computed independently.
+        let sig: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let got = log_mel_128(&sig);
+        let win = hann_window(400);
+        let mags = stft_mag(&sig, 400, 160, &win, true);
+        let fb = mel_filterbank(16_000, 400, 128, 0.0, 8000.0);
+        let power: Vec<Vec<f32>> = mags
+            .iter()
+            .map(|f| f.iter().map(|&x| x * x).collect())
+            .collect();
+        let mut want = apply_mel(&power, &fb);
+        want.pop(); // upstream drops the last STFT frame
+        assert_eq!(got.len(), want.len());
+        for (g_row, w_row) in got.iter().zip(want.iter()) {
+            let logged: Vec<f32> = w_row.iter().map(|&x| x.max(1e-10).log10()).collect();
+            let max = logged.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            for (g, l) in g_row.iter().zip(logged.iter()) {
+                let want_v = ((l.max(max - 8.0)) + 4.0) / 4.0;
+                assert!((g - want_v).abs() < 1e-5, "got {g} want {want_v}");
+            }
+        }
     }
 
     #[test]

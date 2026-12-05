@@ -147,10 +147,12 @@ Known caveats (v0.2 integration, Dec 2, 2026):
   (not installed on the build VM): implemented from documented Kaldi
   defaults; judgement calls (whole-signal DC removal before framing,
   log floor `ln(max(e, 1e-10))`) are documented in code.
-- **`istft_from_post` length**: returns `480·T_mel + 16` samples;
-  upstream `torch.istft(center=True)` may trim to exactly `480·T_mel`.
-  The 16-sample (0.67 ms) tail is inaudible; kept the v0.1-tested
-  behavior rather than guessing.
+- **`istft_from_post` length**: returns `480·T_mel` samples, matching
+  upstream `torch.istft(center=True)` (trims `n_fft/2 = 8` samples from
+  each end of the overlap-add output). The trim also removes the
+  under-normalized edge samples that produced a deterministic
+  0.21-amplitude end-click in every pre-round-2 file (round-2
+  measurement §11).
 - **`fft::stft_mag` right reflect-pad was reversed in v0.1** (ascending
   instead of descending); fixed in v0.2 — it shifted the last
   center=True STFT frame by one sample.
