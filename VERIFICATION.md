@@ -5,6 +5,172 @@ All commands run from `~/workspace/chatterbox-rs` with
 `export PATH="$HOME/.cargo/bin:$PATH"` unless noted. Toolchain: cargo/rustc
 **1.99.1** stable. Date: **Dec 2, 2026**.
 
+## Noise fix — mel-scale correction (Dec 5, 2026, cargo/rustc 1.99.1)
+
+Root cause (isolated Dec 5, full analysis in `docs/noise-isolation.md`):
+the mel filterbank omitted librosa's Slaney area normalization, so every
+mel was +3.1…+5.6 log units too high; HiFT's `exp()` then over-drove into
+the ±0.99 clamp. No denoiser / noise gate / low-pass was added — the fix
+is at the design level only. The pre-fix outputs are preserved locally
+(gitignored weights dirs) as `weights-turbo/synth_real_v03_noisy.wav`
+and `weights-nano/probe_nano_v03_noisy.wav`; pre-fix metrics JSONs as
+`docs/noise-spectrograms/metrics_v03_before.json` /
+`metrics_followup_v03_before.json`.
+
+### Fixes (files:lines)
+
+- `crates/chatterbox-core/src/audio.rs:131-160` — `mel_filterbank` now
+  multiplies each triangular row by Slaney `enorm = 2/(f_hi − f_lo)`
+  (librosa default, all three upstream call sites). Covers the 80-bin
+  S3Gen, 128-bin tokenizer, and 40-bin voice-encoder frontends, plus the
+  CAMPPlus 80-bin fbank in `conditioning.rs` (same shared function).
+- `crates/chatterbox-core/src/audio.rs:210-227` — `log_mel_80_s3gen`
+  reflect-pads (720, 720) before the `center=False` STFT (upstream
+  `mel.py`: `(n_fft − hop)/2`); new helper `reflect_pad`. 10 s now yields
+  500 frames / 250 prompt tokens (was 497 / 248).
+- `crates/chatterbox-core/src/vocoder.rs:1316` — `istft_from_post`
+  clips magnitude at 100 before the iSTFT (upstream `hifigan.py:412`).
+- `crates/chatterbox-core/src/tensor.rs:279-282` — `Tensor::gelu` is now
+  exact-erf (HF GPT-2 default) instead of the tanh approximation; the
+  Abramowitz–Stegun `erf_f32` moved here from `s3gen.rs` so both GELU
+  paths share it. Small numerical deviation, not a noise cause.
+- `crates/chatterbox-core/src/t3.rs` — new Llama prefill/step agreement
+  test (the GPT-2 path already had one; the Llama path had none).
+- New tests: `mel_filterbank_is_slaney_normalized` (row peaks at
+  `enorm`, 0.044 → 0.0038, not 1.0), `s3gen_mel_10s_is_500_frames`,
+  `gelu_exact_erf_spot_values`; `mel_shapes` updated 47 → 50 frames
+  for 1 s (the correct upstream value).
+
+NOT done (deliberately out of scope): loading the checkpoint's stored
+`tokenizer._mel_filters` instead of recomputing the 128-bin bank
+(`docs/noise-isolation.md` §8 item 3 — the recomputed Slaney bank is
+close, but the stored bank's exact provenance could not be reproduced
+from the librosa formula alone); the atrophied F0 predictor /
+`m_source.l_linear` (checkpoint property, audibly inert — see the
+isolation doc §3, do not chase).
+
+### Mel-scale check — PASS (temporary probe, deleted after the run)
+
+Prompt mel on `weights-turbo/ref_real.wav` (full 12 s, 600 frames):
+mean **−5.02**, median −5.03, range [−11.50, +1.29], band 0 −5.58,
+band 79 −8.34. Isolation doc's upstream-faithful Slaney numbers were
+mean −4.94, band 0 −5.55, band 79 −8.33 (10 s truncation) — match.
+Before the fix: mean −0.60, band 79 −2.76.
+
+### CPU tests — PASS (136 passed, 1 ignored)
+
+`cargo test --workspace`: 136 passed, 0 failed, 1 ignored (real-weights
+e2e), re-run after the final formatting fixes. (Was 132 in v0.3; +4 new
+tests: Slaney normalization, 500-frame mel, GELU spot values, Llama
+prefill/step agreement. The Llama agreement test passes, confirming the
+v0.3 KV-cache fix in that path too.)
+
+### Lint / checks — PASS
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --workspace --all-targets`: **0 warnings**.
+- `cargo check -p chatterbox-core --features cuda`: compiles
+  (runtime NOT verified — no GPU on this VM).
+- `cargo check -p chatterbox-wasm --target wasm32-unknown-unknown`: clean.
+- Wasm size: `target/wasm32-unknown-unknown/release/chatterbox_wasm.wasm`
+  **585,409 B raw, 143,530 B gzipped** — under the <3 MB budget.
+  (Raw cargo output; the wasm-pack/binding output measured in v0.3 was
+  136,683 B / 57,279 B gzipped.)
+
+### Full CLI Turbo synth, same voice + text — COMPLETE, NOISE GONE
+
+```sh
+./target/release/chatterbox-rs synthesize --model turbo \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --voice weights-turbo/ref_real.wav --out weights-turbo/synth_real.wav \
+  --max-tokens 120
+# log: weights-turbo/synth_real.log
+# wrote weights-turbo/synth_real.wav (71056 samples @ 24 kHz, 2.96s)
+```
+
+Wall ~12.7 min (launched 13:33, wrote 13:46). Output: 71,056 samples,
+2.96 s, finite, **peak 0.2511, RMS 0.0254** (was 0.9900 / 0.4135),
+**0.0% samples ≥ 0.999** (was ~9% at ±0.99), crest factor **9.87**
+(was 2.39; reference recording: 9.74). Token count is not printed by
+the CLI; duration 2.96 s ≈ 71 tokens at ~24 tok/s (Nano probe below:
+71 tokens).
+
+**Transcript (whisper-tiny-int8, same local tooling):** *"Hello world,
+this is a test of the turbo voice."* recovered verbatim at the start,
+then Whisper tiny's usual short-audio hallucination loop continues.
+**Verdict: intelligible** — and cleaner than the v0.3 transcript, which
+misheard "Hello" as "How" and "Turbo" as "turtle / Turbobo".
+
+### Nano probe re-run — COMPLETE, NOISE GONE
+
+```sh
+./target/release/examples/stage_probe_turbo --model nano --weights weights-nano \
+  --voice weights-turbo/ref_real.wav \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --max-tokens 120 --out weights-nano/probe_nano.wav
+# log: weights-nano/probe_nano.log
+```
+
+- load 14.47 s; prepare_conditionals 89.85 s (emb `[1, 301, 768]`,
+  **prompt tokens 250** — was 248, confirming the reflect pad)
+- T3 generate **59.30 s for 71 tokens (0.84 s/token)**, EOS; all 71
+  valid (< 6561), incl. 1 × 4299 silence mid-phrase (was 74 tokens)
+- S3Gen meanflow (2 steps) 130.53 s, mel `[1, 148, 80]` (was `[1, 153, 80]`)
+- vocoder 182.96 s, **71,056 samples (2.96 s)**, finite, **peak 0.3757,
+  RMS 0.0527** (was 0.9900 / 0.4428)
+- **Total ≈ 478 s (8.0 min)** vs 393 s in v0.3 (S3Gen/vocoder slower
+  this run; T3 faster — run-to-run wall-clock variance, not a code
+  change in those stages)
+- **Transcript (whisper-tiny-int8):** *"and the world, this is a test
+  of the turbo voice. This is a tests of the turbobo voice…"* — phrase
+  recovered, same tiny-model mishearings/repetition loop as v0.3.
+  **Verdict: intelligible.**
+
+### Before / after noise metrics (same scripts, `docs/measure_noise*.py`)
+
+`docs/noise-spectrograms/metrics.json` / `metrics_followup.json` now
+hold the after numbers; `docs/noise-measurement.md` §11 records the
+after table. `probe_real.wav` in the tables below is still the v0.3
+stage probe (not re-run — the CLI synth is the Turbo evidence now).
+
+| metric | Turbo before (v0.3) | Turbo after | Nano before (v0.3) | Nano after | ref_real |
+|---|---|---|---|---|---|
+| Overall RMS | 0.4135 | **0.0254** | 0.4427 | **0.0527** | 0.0467 |
+| Peak | 0.9900 | **0.2511** | 0.9900 | **0.3757** | 0.4552 |
+| Crest factor | 2.39 | **9.87** | 2.24 | 7.13 | 9.74 |
+| Samples ≥ 0.999 | 0.0%* | **0.0%** | 0.0%* | **0.0%** | 0.0% |
+| Quietest-decile 10 ms RMS | 0.00296 (−50.6 dBFS) | **0.000149 (−76.5 dBFS)** | 0.00507 (−45.9 dBFS) | **0.000133 (−77.5 dBFS)** | 0.00030 (−70.4 dBFS) |
+| Gap flatness | 0.388 | **0.064** | 0.384 | **0.092** | 0.068 |
+| Gap spectral centroid | 4028 Hz | **1969 Hz** | 3677 Hz | **2190 Hz** | 1672 Hz |
+| Gap energy > 4 kHz | 50.5% | **9.7%** | 39.9% | **2.9%** | 5.1% |
+| Gap energy > 8 kHz | 13.1% | **4.1%** | 13.3% | **0.7%** | 0.0% |
+| Gap slope 1–8 kHz | −3.1 dB/dec | **−16.7 dB/dec** | −7.2 dB/dec | **−38.5 dB/dec** | −33.1 dB/dec |
+| Gap below speech (level-norm.) | 47.7 dB | **48.6 dB** | 43.5 dB | **57.1 dB** | 48.7 dB |
+| Quiet frames < 0.005 (10 ms) | 12.4% | **37.5%** | 5.6% | **31.1%** | 31.0% |
+| Quiet frames < 0.02 (10 ms) | 22.7% | **56.4%** | 18.0% | **50.7%** | 47.6% |
+| Trailing 10×10 ms frames | steady ~0.0040 hiss | **all 0.0001** | steady ~0.005 | **all 0.0001** | — |
+| Min 50 ms frame RMS | 0.00136 | **0.00011** | 0.00459 | **0.00010** | 0.00022 |
+
+\* v0.3 "0.0% ≥ 0.999" is the 16-bit quantization view: samples sat at
+±0.99 (the `audio_limit` clamp), i.e. ~9% of samples were clamped, not
+hard-clipped at 1.0. After the fix nothing reaches the clamp at all.
+
+Reading the after column: the floor is now **at or below the reference
+recording's own floor** (−76.5 / −80 dBFS vs −70.4 dBFS), its spectrum is
+low-frequency room-tone-like (flatness 0.06–0.09 vs ref 0.068; slope
+−17/−38 dB/dec vs ref −33), and the file ends in true silence. The
+reported noise is fixed. No human has listened yet — the numbers say
+the hiss is gone, a listen is still the final confirmation.
+
+### Still open (not verified on this VM)
+
+- Human listen of a fixed real-voice phrase (numbers + Whisper
+  transcript only so far).
+- Full CLI Nano `synthesize` (Nano stage probe done, see above; CLI path
+  is the same `generate()` the probe exercises).
+- CUDA runtime (no GPU on this VM).
+- WebGPU runtime in a real browser (compile-checked only).
+
 ## v0.3 — Turbo (Dec 2, 2026, cargo/rustc 1.99.1)
 
 ### CPU tests — PASS (132 passed, 1 ignored)
@@ -190,13 +356,155 @@ covered by the prefill/step tests.
 
 ### Still open (not verified on this VM)
 
-- Nano real-weights run (`t3_nano_v1.safetensors` not downloaded;
-  Nano shares the Turbo path and is unit-tested, but has no probe).
-- Full CLI Turbo `synthesize` completion + audio quality judgement
-  (probe is capped at 8 tokens against a sine tone; see the
-  no-real-voice caveat above).
+- Full CLI Nano `synthesize` (Nano stage probe done, see follow-up below;
+  CLI path is the same `generate()` the probe exercises, so this is a
+  formality, not a new code path).
 - CUDA runtime (no GPU on this VM).
 - WebGPU runtime in a real browser (compile-checked only).
+- Human listen of a real-voice phrase (intelligibility is established by
+  Whisper transcript below, not by ear).
+
+### v0.3 follow-up — real-voice Turbo synth + Nano probe (Dec 2, 2026)
+
+#### Real voice — SOURCED + VERIFIED SPEECH
+
+- Source: LibriVox solo recording **"Pride and Prejudice (version 2)"**,
+  Jane Austen, read by **Annie Coleman**, 2006-01-23, archive.org item
+  `solo_pride_librivox`, file
+  `prideandprejudice_01-04_austen_apc_64kb.mp3` (27:08, 64 kbps MP3,
+  22.05 kHz stereo). Direct URL:
+  `https://archive.org/download/solo_pride_librivox/prideandprejudice_01-04_austen_apc_64kb.mp3`
+  License: **public domain** (LibriVox recordings are public domain).
+- Segment used: **60–72 s** of the chapters 1–4 file (early Chapter 1
+  narration, single speaker), converted with ffmpeg to 16 kHz mono WAV:
+  `weights-turbo/ref_real.wav` (gitignored), **12.000 s**, 192,000
+  samples, RMS 0.0467, peak 0.4552, ffmpeg volumedetect mean −26.6 dB.
+  (Two other windows measured: 30–42 s mean −30.3 dB, 120–132 s mean
+  −23.1 dB; 60–72 s chosen as clean mid-level narration.)
+- Verified as speech by local transcription (whisper-tiny-int8 via the
+  fixed whisper.apr **v3** bundle — the v2 bundle traps on the
+  `Instant::now` wasm timer bug; helper script saved outside the repo
+  at `~/workspace/transcribe-whisper.mjs`): the first sentences come
+  back correctly as the *Pride and Prejudice* opening — *"My dear Mr.
+  Bennett said his lady to him one day, 'Have you heard that Netherfield
+  Park is let at last?'"* (Whisper tiny then hallucinates repetitions;
+  the opening is unambiguous). LibriSpeech was tried first and is NOT
+  usable from this VM: the Hugging Face `librispeech_asr` rows API
+  returns 401 (gated dataset).
+- `prepare_conditionals` accepts the 16 kHz mono ref as-is (any sample
+  rate; resampled internally to 24 kHz / 16 kHz). 12 s → prompt tokens
+  248 (under the 375 cap), prompt emb `[1, 301, 1024]`.
+
+#### Full CLI Turbo synthesize — COMPLETE, EOS, INTELLIGIBLE
+
+```sh
+./target/release/chatterbox-rs synthesize --model turbo \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --voice weights-turbo/ref_real.wav --out weights-turbo/synth_real.wav \
+  --max-tokens 120
+# log: weights-turbo/synth_real.log
+# wrote weights-turbo/synth_real.wav (77296 samples @ 24 kHz, 3.22s)
+```
+
+- Wall ~13 min (launched 13:23, wrote 13:36). Cap `--max-tokens 120`;
+  default is 1000, which would have been ~80 min at Turbo CPU speed —
+  always cap on this VM.
+- Output: `weights-turbo/synth_real.wav`, **77,296 samples @ 24 kHz,
+  3.22 s**, finite=true, **peak 0.9900, RMS 0.4135**, 98.7% nonzero.
+  Peak 0.99 is the HiFT vocoder's by-design `audio_limit` clamp
+  (`vocoder.rs:1327`); ~9% of samples sit at ±0.99 (model saturation,
+  not a port bug). Final 0.22 s fades to RMS 0.024 (`trim_fade`).
+- **Tokens: 78 + EOS.** The CLI does not print the token count; the
+  number comes from the stage probe below, run with the identical
+  text/voice/cap/seed (0) — 78 tokens, stopped on EOS before the 120
+  cap. 78 tokens ≈ 3.22 s audio ≈ 24 tok/s, matching the ~25 tok/s
+  design rate.
+- **Transcript (whisper-tiny-int8, same local tooling):** first
+  repetitions — *"How the world, this is a test of the turtle voice.
+  Hello world! This is A Test Of The Turtle voice! Hello world, This
+  Is A TEST OF THE Turbobo Voice."* The target phrase is recovered in
+  full; Whisper tiny mishears the rare word "Turbo" as "turtle /
+  Turbobo / Turbbo" (and repeats the phrase — its known short-audio
+  hallucination loop). **Verdict: intelligible.** Metrics prove the
+  pipeline runs; this transcript is what proves it sounds right. No
+  human has listened yet.
+
+#### Turbo stage probe, real voice — per-stage timings
+
+```sh
+./target/release/examples/stage_probe_turbo --weights weights-turbo \
+  --voice weights-turbo/ref_real.wav \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --max-tokens 120 --out weights-turbo/probe_real.wav
+# log: weights-turbo/probe_real.log
+```
+
+- load **16.64 s**; prepare_conditionals **77.00 s** (emb `[1, 301,
+  1024]`, 248 prompt tokens — vs 42.07 s / 148 tokens for the 6 s sine
+  ref); BPE `"Hello world, this is a test of the Turbo voice."` →
+  `[15496, 995, 11, 428, 318, 257, 1332, 286, 262, 22278, 3809, 13]`
+- T3 generate **390.47 s for 78 tokens (5.01 s/token)**, EOS reached
+  (78 < 120 cap); all 78 valid (< 6561), incl. 2 × 4299 silence
+  mid-phrase
+- S3Gen meanflow (2 steps) **98.22 s**, mel `[1, 161, 80]`
+- vocoder **149.52 s**, 77,296 samples (3.22 s), finite=true,
+  peak 0.9900, rms 0.4279; wrote `weights-turbo/probe_real.wav`
+- **Total ≈ 732 s (12.2 min).**
+- First probe attempt was killed by a service/VM restart mid-run
+  (prepare had finished: 78.14 s, 248 prompt tokens); re-run completed
+  cleanly. `/tmp` does not survive a restart — the transcribe helper
+  now lives under `~/workspace/`.
+- **Non-bit-reproducibility, NOT a bug:** `synth_real.wav` vs
+  `probe_real.wav` differ in 74,760 / 77,296 samples (same length,
+  same 77,296-sample count) despite identical tokens/seed — because
+  `S3Gen::tokens_to_mel` seeds its flow-matching starting noise from
+  `SystemTime::now()` (`s3gen.rs:2178-2184`), matching upstream's
+  fresh-noise behaviour. T3 tokens are seed-deterministic; the
+  mel/vocoder stage is not bit-reproducible run-to-run. The probe
+  output transcribes as the same phrase (*"Honey World, this is a
+  test at the turbo voice. … Hello world! This has attached it to
+  Turbo Voice?"*), confirming content is stable across noise draws.
+  A `--seed` for S3Gen would be needed for full determinism (not
+  implemented; no code change made for this run).
+
+#### Nano real-weights probe — COMPLETE, EOS, INTELLIGIBLE, 5.4× faster T3
+
+- Download: `curl` (CLI `download` fails on this VM — rustls does not
+  trust the egress-proxy MITM CA, known quirk).
+  `t3_nano_v1.safetensors` **869,899,204 B exact** from
+  `https://huggingface.co/ResembleAI/chatterbox-nano/resolve/main/t3_nano_v1.safetensors`
+  (~3.5 min at ~4 MB/s). The other 6 manifest files are the Turbo
+  files, **hardlinked** from `weights-turbo/` (no re-download):
+  `s3gen_meanflow.safetensors`, `s3gen.safetensors`, `ve.safetensors`,
+  `vocab.json`, `merges.txt`, `tokenizer_config.json` (plus
+  `special_tokens_map.json`, `added_tokens.json`, `conds.pt`).
+  `weights-nano/` is gitignored.
+- Probe (same voice/text/cap 120, `--model nano`,
+  log `weights-nano/probe_nano.log`):
+
+```sh
+./target/release/examples/stage_probe_turbo --model nano --weights weights-nano \
+  --voice weights-turbo/ref_real.wav \
+  --text "Hello world, this is a test of the Turbo voice." \
+  --max-tokens 120 --out weights-nano/probe_nano.wav
+```
+
+- load **9.07 s** (vs Turbo 16.64 s); prepare_conditionals **75.39 s**
+  (emb `[1, 301, 768]` — GPT-2-small 768-dim — 248 prompt tokens)
+- T3 generate **68.98 s for 74 tokens (0.93 s/token)** — **5.4× faster
+  than Turbo's 5.01 s/token**; EOS reached (74 < 120 cap)
+- S3Gen meanflow (2 steps) **94.62 s**, mel `[1, 153, 80]`; vocoder
+  **144.80 s**, **73,456 samples (3.06 s)**, finite=true,
+  peak 0.9900, rms 0.4428; wrote `weights-nano/probe_nano.wav`
+- **Total ≈ 393 s (6.5 min)** vs Turbo 12.2 min. S3Gen/vocoder dominate
+  both (shared weights); Nano's win is entirely the smaller T3.
+- **Transcript (whisper-tiny-int8):** *"Bam world, this is a test of
+  the turboboice. … This is a Test of the Turbobois. The World! This
+  Is A Test Of The Turbo Voice."* — same phrase, intelligible; same
+  tiny-model mishearings ("Hello" → "Bam", "Turbo" → "turbobo").
+- **No Nano-specific failures.** No code changes were needed for any
+  run in this follow-up, so **no push** (local tree = remote main
+  `13927a62` content; verified identical trees before starting).
 
 ### Coordinator re-verification — v0.3 (Dec 2, 2026, cargo/rustc 1.99.1, independent re-run)
 

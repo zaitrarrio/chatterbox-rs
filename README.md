@@ -12,9 +12,20 @@ HiFT vocoder → 24 kHz WAV.
 > generation, `time_embed_mixer` + `basic_euler`, Turbo conditioning
 > (ref > 5 s, 375-token prompt, −27 LUFS). Proven end-to-end against
 > the real Turbo weights on Dec 2, 2026 (see `VERIFICATION.md`).
-> Nano is implemented but **not yet run against real Nano weights**.
+> Nano is now also **run against real Nano weights** (same day, same
+> real voice): 74 tokens at 0.93 s/token, EOS, 3.06 s intelligible
+> audio — see `VERIFICATION.md`.
 > v0.3 also fixes a KV-cache time/head layout bug that affected v0.2's
 > Llama path (see `VERIFICATION.md`).
+> **Dec 5, 2026 — noise fix:** the Dec 5 user-reported hiss is fixed at
+> the source — the mel filterbank now applies librosa Slaney
+> normalization (it was +4.3 log units too high, over-driving HiFT into
+> the ±0.99 clamp), plus the missing (720, 720) reflect pad and a
+> magnitude clip in the vocoder. Re-synthesized with the same voice and
+> text, the gap floor fell from −50.6 dBFS to −76.5 dBFS (Turbo) /
+> −77.5 dBFS (Nano) — at or below the reference recording's own floor —
+> with the phrase still intelligible by Whisper transcript. See
+> `VERIFICATION.md` and `docs/noise-isolation.md`.
 
 ## Stack decision (read first)
 
@@ -266,7 +277,7 @@ the prompt. Implemented as 376.
 | `conds.pt` built-in voices | not parsed | torch pickle; use a reference WAV |
 | Perth watermark | omitted | separate model; outputs are unwatermarked |
 | wasm `synthesize` weight-fetch path | stub | weights are 3.19 GB (standard) / 3.9 GB (turbo); needs URL-prefix fetch + IndexedDB/OPFS caching (v0.3). The async readback it would use is implemented; native `synthesize` works with downloaded weights. |
-| Nano real-weights run | not run | `t3_nano_v1.safetensors` not downloaded; Nano shares the Turbo GPT-2 + meanflow path and is unit-tested with tiny weights, but has no real-weights probe yet |
+| Nano real-weights run | run Dec 2, 2026 | `t3_nano_v1.safetensors` (869,899,204 B) probed with a real voice: 74 tokens at 0.93 s/token, EOS, 3.06 s intelligible audio; S3Gen/vocoder shared with Turbo dominate the ~6.5 min total (see `VERIFICATION.md`) |
 | Long-audio tokenizer sliding window (>30 s) | truncates | `tokenize_wav` truncates to `max_len`; upstream's mixed-batch sliding window is not ported |
 | Quantized weight storage | loader not wired | `quant.rs` exists; future work |
 | Padded-batch / chunk masks | all-ones no-ops | B=1 exact-length is upstream's only inference path |
@@ -300,8 +311,12 @@ cargo test --workspace   # 132 passed, 1 ignored (real-weights e2e)
   loads in 18 s, prepares conditionals, generates tokens (5.9 s/token
   on the naive CPU engine), runs meanflow S3Gen (2 steps) + HiFT and
   emits finite audio. Full CLI `synthesize` of a short phrase is a
-  ~10–15 min job on this VM; audio quality is still unverified
-  (nobody has listened to a real-voice phrase yet).
+  ~10–15 min job on this VM; a real-voice phrase was synthesized and
+  transcribed Dec 2, 2026 (Turbo: 78 tokens + EOS, 3.22 s; Nano: 74
+  tokens + EOS, 3.06 s) and judged intelligible by Whisper transcript
+  — see `VERIFICATION.md`. Both were re-synthesized Dec 5, 2026 after
+  the noise fix (Turbo 2.96 s, Nano 71 tokens, 2.96 s; gap floor
+  −76.5/−77.5 dBFS, phrase still intelligible). No human has listened yet.
 
 ## Layout
 

@@ -572,6 +572,41 @@ mod tests {
     }
 
     #[test]
+    fn prefill_and_step_agree() {
+        // Prefill over 5 tokens == prefill over 4 + one decode step at
+        // position 4 (RoPE offset must match the prefill positions).
+        // The GPT-2 path has the same test (t3_gpt2.rs); the Llama path
+        // had none, so a KV-cache transpose bug here would go uncaught.
+        let cfg = tiny_cfg();
+        let t3 = T3::random(cfg.clone(), 1);
+        let x = Tensor::rand(vec![1, 5, 1024], 4, -0.1, 0.1);
+        let fresh_caches = || {
+            (0..cfg.llama.num_hidden_layers)
+                .map(|_| KvCache::new(1, cfg.llama.num_attention_heads, cfg.llama.head_dim()))
+                .collect::<Vec<_>>()
+        };
+        let mut caches = fresh_caches();
+        let full = t3.forward_prefill_with_caches(&x, &mut caches).unwrap();
+        let first4 = Tensor::new(vec![1, 4, 1024], x.data[..4 * 1024].to_vec()).unwrap();
+        let mut caches2 = fresh_caches();
+        let _ = t3
+            .forward_prefill_with_caches(&first4, &mut caches2)
+            .unwrap();
+        let last = Tensor::new(vec![1, 1, 1024], x.data[4 * 1024..].to_vec()).unwrap();
+        let h5 = t3.forward_step(&last, &mut caches2, 4).unwrap();
+        let full_last: Vec<f32> = full.data[4 * 1024..].to_vec();
+        let max_diff = full_last
+            .iter()
+            .zip(h5.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("llama prefill/step max diff: {max_diff}");
+        for (a, b) in full_last.iter().zip(h5.data.iter()) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
     fn generate_stops_at_eos_or_limit() {
         // Random weights: generation still terminates (max_new_tokens cap).
         let t3 = T3::random(tiny_cfg(), 5);

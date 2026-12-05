@@ -68,7 +68,7 @@ use crate::error::{ChatterboxError, Result};
 use crate::nn::{layer_norm, sdpa, Embedding, Linear};
 use crate::s3tokenizer::{tokenize_wav, AudioEncoderV2};
 use crate::sampling::Rng;
-use crate::tensor::Tensor;
+use crate::tensor::{erf_f32, Tensor};
 use crate::weights::MmapWeights;
 
 // ---------------------------------------------------------------------------
@@ -326,20 +326,8 @@ pub(crate) fn bmm4(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     Tensor::new(vec![ba, h, m, n], out)
 }
 
-/// Error function (Abramowitz & Stegun 7.1.26, |ε| ≤ 1.5e-7).
-pub(crate) fn erf_f32(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let y = 1.0
-        - (((((1.0614054 * t - 1.453152) * t) + 1.4214137) * t - 0.28449672) * t + 0.2548296)
-            * t
-            * (-x * x).exp();
-    sign * y
-}
-
 /// Exact-erf GELU (upstream `nn.GELU` default / diffusers `GELU`).
-/// NOTE: this is NOT `Tensor::gelu`, which is the tanh approximation.
+/// Shares `erf_f32` with `Tensor::gelu` (tensor.rs).
 pub(crate) fn gelu_erf(x: &Tensor) -> Tensor {
     x.map(|v| 0.5 * v * (1.0 + erf_f32(v / std::f32::consts::SQRT_2)))
 }

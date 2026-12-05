@@ -277,8 +277,11 @@ impl Tensor {
     }
 
     pub fn gelu(&self) -> Self {
-        // tanh approximation (matches HF GELU "tanh" used by GPT-2; Llama uses SiLU).
-        self.map(|x| 0.5 * x * (1.0 + (0.7978846 * (x + 0.044715 * x * x * x)).tanh()))
+        // Exact-erf GELU: HF GPT-2's default activation (`gelu`, not
+        // `gelu_new`/tanh). The tanh approximation used before is a small
+        // numerical deviation, not a noise cause, but exact erf is what
+        // the checkpoint was trained with.
+        self.map(|x| 0.5 * x * (1.0 + erf_f32(x / std::f32::consts::SQRT_2)))
     }
 
     /// Snake activation (HiFT): x + sin^2(alpha * x) / alpha, per-channel alpha.
@@ -437,9 +440,32 @@ impl Tensor {
     }
 }
 
+/// Error function (Abramowitz & Stegun 7.1.26, |ε| ≤ 1.5e-7).
+/// Shared by exact-erf GELU (`Tensor::gelu`) and S3Gen's `gelu_erf`.
+pub(crate) fn erf_f32(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0
+        - (((((1.0614054 * t - 1.453152) * t) + 1.4214137) * t - 0.28449672) * t + 0.2548296)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gelu_exact_erf_spot_values() {
+        // gelu(0) = 0; gelu(1) = Φ(1) ≈ 0.84134475; gelu(-1) ≈ -0.15865525.
+        let t = Tensor::new(vec![3], vec![0.0, 1.0, -1.0]).unwrap();
+        let g = t.gelu();
+        assert!((g.data[0]).abs() < 1e-7);
+        assert!((g.data[1] - 0.841_344_7).abs() < 1e-6);
+        assert!((g.data[2] + 0.15865525).abs() < 1e-6);
+    }
 
     #[test]
     fn matmul_identity() {

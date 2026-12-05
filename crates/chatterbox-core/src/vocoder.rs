@@ -1313,7 +1313,11 @@ pub fn istft_from_post(post: &Tensor, cfg: &VocoderConfig) -> Result<Vec<f32>> {
     for ti in 0..t {
         let mut frame = Vec::with_capacity(half);
         for k in 0..half {
-            let mag = post.data[k * t + ti].exp();
+            // Upstream `_istft` (hifigan.py:412) clips magnitude at 1e2
+            // before the iSTFT; without the clip an overdriven conv_post
+            // output is amplified without bound instead of capped at
+            // ln(100) ≈ 4.6.
+            let mag = post.data[k * t + ti].exp().min(100.0);
             let ph = post.data[(9 + k) * t + ti].sin();
             // magnitude * (cos(phase) + i sin(phase)); upstream stores
             // phase as sin only and reconstructs via ISTFT magnitude/phase.
